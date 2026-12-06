@@ -1,6 +1,6 @@
 Console Overlay for Playnite
 
-A console-style overlay menu for Playnite. Press the controller's Guide/PS button (or a keyboard shortcut) while you play: the game is paused, a menu appears over it, and you can go back to the game, take a screenshot, check your achievements (Playnite Achievements or Steam), leave to Playnite, close the game or power off the PC — all from the couch, with a controller.
+A console-style overlay menu for Playnite. Press the controller's Guide/PS button (or a keyboard shortcut) while you play: the game is paused, a menu appears over it, and you can go back to the game, take a screenshot, check your achievements (Achievement Watcher Next, Playnite Achievements or Steam), leave to Playnite, close the game or power off the PC — all from the couch, with a controller.
 
 > Español: [README.es.md](README.es.md)
 
@@ -23,6 +23,13 @@ Features
 Opens in-game only, like a console. It does nothing on Playnite's home screen (unless you enable the power menu there).
 Pauses the game while the menu is open and mutes only the game's audio. Games with anti-cheat (EasyAntiCheat, BattlEye, Vanguard...) are not paused, so you never lose an online match.
 Menu: back to the game · screenshot · save clip · captures and clips gallery · achievements · go to Playnite (the game stays paused) · end game · power menu (suspend / restart / shut down).
+Redesigned main menu (1.4.0): a "Now playing" card with the cover, play time and an achievements bar, the last frame of your game as a large thumbnail, and a background that keeps the colours of the game art.
+Achievements, console style: metallic trophies (bronze, silver, gold, platinum), All / Unlocked / Pending tabs and a detail card with rarity, unlock date and the screenshot taken when you earned it. Sources: Achievement Watcher Next 3.x (live), Playnite Achievements or Steam's local files; "Automatic" picks whichever has data.
+Help for pending achievements: press A on one to search a guide in a full-screen browser window driven with the controller, or, as optional and experimental extras, watch a video guide inside the menu (needs mpv and yt-dlp) or read a short AI summary.
+Make it yours: the "Look" settings tab lets you turn rows on or off and reorder them, and choose row style (Minimalist or Cards), row colour (one per row, a single accent or the classic white), text size, list width and reduced motion.
+Confirmation screen: shut down, restart, sleep, end game and switch game ask in a centered card that shows the game they affect; "Cancel" is focused by default.
+Downloads: with [Console Update Center](https://github.com/galcn10/ConsoleUpdateCenter) installed, the Start button opens its Downloads panel on top of the menu, which stays frozen and blurred behind it.
+New-version notice: when a newer version is published, a card offers to download and install it in one press (Playnite still asks before installing). It can be turned off.
 Looks native: cover art from your library, live preview (last frame if the game is paused), session timer, clock, and controller battery for several controllers at once (DualSense, DualShock, Xbox, Switch Pro, 8BitDo and other SDL controllers).
 Follows your Playnite theme: colors and font are read from the theme you use (or from the game's cover art), and the button icons follow the controller type configured in Playnite's fullscreen settings.
 Works with games run as administrator: opens the menu without pausing and can remove the "run as administrator" flag if you ask it to.
@@ -36,12 +43,12 @@ Requirements
 Windows 10 or 11 · Playnite 10. Developed and tested in Fullscreen mode; Desktop mode is untested.
 A controller or a keyboard shortcut. The Guide/PS button needs the controller to be visible to Playnite (SDL).
 Install
-Download ConsoleOverlay_x_y_z.pext from the Releases page.
+Download ConsoleOverlay_galcn10_x_y_z.pext from the [Releases page](https://github.com/galcn10/ConsoleOverlay/releases).
 Double-click it (or drag it onto Playnite). Playnite asks to install and restart.
 Open Add-ons → Extensions settings → Console Overlay.
 Optional: in-menu clip player (mpv)
 
-Clips can play inside the overlay using mpv, a free video player. It is not included in the plugin. To enable it, download an mpv build for Windows, and copy mpv.exe (with its DLLs, if any) into a folder named mpv inside the plugin folder (%AppData%\Playnite\Extensions\ConsoleOverlay_galcn10\mpv\). Without it, selecting a clip opens it in the Windows player instead. mpv is GPL licensed and runs as a separate program; see THIRD-PARTY-NOTICES.txt.
+Clips can play inside the overlay using mpv, a free video player. It is not included in the plugin. To enable it, download an mpv build for Windows, and copy mpv.exe (with its DLLs, if any) into a folder named mpv inside the plugin folder (%AppData%\Playnite\Extensions\ConsoleOverlay_galcn10\mpv\). Since 1.4.0 you can also pick mpv.exe from the settings ("mpv player"), wherever it is, so it survives plugin updates. Video guides for achievements also need yt-dlp. Without mpv, selecting a clip opens it in the Windows player instead. mpv is GPL licensed and runs as a separate program; see THIRD-PARTY-NOTICES.txt.
 
 Quick start
 Controller: press the Guide/PS button (on by default) to open the menu or return to the game. Long press: power menu. If Steam or another program already uses that button, disable its action there, or turn on the alternative in Open the menu: hold Select + Start for 1 s (off by default). A notification explains this the first time.
@@ -62,10 +69,12 @@ End the game	Normal close, then force. For elevated games it asks Windows for ad
 Power commands	cmd /c <command> with the commands in settings (default shutdown /r /t 0, shutdown /s /t 0), and the standard suspend call	Restart, shut down, suspend
 Remove "run as administrator"	Edits the current user's compatibility flag in HKCU\...\AppCompatFlags\Layers for that game's exe, only if you accept or enable the option	Let the game be paused
 Read the player	Windows media controls (read what is playing; send play/pause, next, previous)	Show the music card and control it from the controller
-Read achievements	Read-only access to the database of the Playnite Achievements plugin and to Steam's local stats files	Show achievements in the menu
+Read achievements	Read-only access to the database of the Playnite Achievements plugin, to Steam's local stats files and to the local bridge of Achievement Watcher Next	Show achievements in the menu
+Check for a new version	Reads installer.yaml of this repository on GitHub about once a day; downloads the package only when you press "Download and install"	New-version notice (can be turned off)
+Achievement help (optional)	Opens a web search in its own browser window; the video guide searches YouTube through yt-dlp; the AI summary sends the game name, the achievement name and its description to a small service run by the author	Help for pending achievements
 Playnite setting	While a game runs, "Guide button focuses Playnite" is limited to "only when no game is running", and restored when the game stops	Playnite would otherwise pop up when you press the button
 
-It does not use the network, collect data, or modify game files. Everything it stores lives in the plugin's data folder.
+It does not collect data, needs no account and does not modify game files. The network is used only for what the table lists: the new-version check and, if you use it, the achievement help. Everything it stores lives in the plugin's data folder.
 
 Known limitations
 Games in true exclusive fullscreen may show a black preview.
