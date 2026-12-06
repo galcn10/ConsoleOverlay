@@ -14,6 +14,19 @@ using Playnite.SDK;
 
 namespace ConsoleOverlay
 {
+    // Pregunta de confirmación (apagar, reiniciar, finalizar el juego…): tarjeta centrada con el icono de la acción, la pregunta,
+    // su consecuencia y dos botones en horizontal. Las opciones siguen siendo las dos filas de siempre (0 = sí, 1 = no).
+    internal sealed class ConfirmSpec
+    {
+        public string Glyph;      // icono de la acción
+        public string Title;      // la pregunta
+        public string Sub;        // qué pasará (puede ir vacío)
+        public string GameName;   // juego afectado (null = no se muestra)
+        public ImageSource Cover; // su carátula (null = la del juego en curso, si la hay)
+        public string YesText;    // botón de la acción («Apagar»)
+        public string NoText;     // botón de cancelar
+    }
+
     internal sealed class MenuEntry
     {
         public string Glyph;
@@ -31,6 +44,10 @@ namespace ConsoleOverlay
         // «Logros» con el platino (o todos los trofeos): trofeo de platino grande en la insignia.
         public bool Platinum;
         public Brush PlateBrush;
+        // Pantalla principal: identificador de la fila, grupo (0 juego, 1 información, 2 sistema) y fila discreta (sin nada en curso).
+        public string Id;
+        public int Group;
+        public bool Compact = false;
 
         public MenuEntry(string glyph, string text)
         {
@@ -52,7 +69,7 @@ namespace ConsoleOverlay
     // Ventana del menú (a pantalla completa, diseñada sobre un lienzo de
     // 1920x1080 que se escala). Se maneja con el mando, el teclado o el ratón.
     // ----------------------------------------------------------------------
-    internal sealed class MenuWindow : Window
+    internal sealed partial class MenuWindow : Window
     {
         private static readonly ILogger logger = LogManager.GetLogger();
         private static Brush Make(string hex)
@@ -68,6 +85,7 @@ namespace ConsoleOverlay
         private static Brush SelBrush = Make("#F7F8FB");
         private static readonly Brush TextBrush = Make("#F2F4F8");
         private static readonly Brush SelTextBrush = Make("#0D0F14");
+        private static readonly Brush ClassicDescBrush = Make("#5B6272");   // descripción sobre la fila blanca del estilo clásico
         private static Brush MutedBrush = Make("#B4BBCF");
         private static Brush PillBrush = Make("#232838");
         private static readonly Brush DangerBrush = Make("#FF8A80");
@@ -90,13 +108,15 @@ namespace ConsoleOverlay
             accent = acc;
             Color a = acc ?? Color.FromRgb(0x8A, 0x93, 0xB0);
             double k = acc == null ? 0 : 1;
-            tintDark = Palette.Mix(BaseDark, a, 0.11 * k);
+            // El color de acento (tema o juego) ya no tiñe tanto: con temas o juegos cálidos todo acababa marrón.
+            // El fondo queda casi neutro (un punto frío, como en consola) y el color solo da un matiz.
+            tintDark = Palette.Mix(BaseDark, a, 0.04 * k);
             BackBrush = Frozen(tintDark);
             Color row = Palette.Mix(Color.FromRgb(0x12, 0x15, 0x1D), a, 0.12 * k);
             // Cristal: degradado vertical (más claro arriba) teñido con el acento. Es un pincel, no un efecto: no cuesta nada al dibujar.
-            Color gTop = Palette.Mix(Colors.White, a, 0.55 * k + 0.0);
-            Color gMid = Palette.Mix(Color.FromRgb(0x12, 0x15, 0x1D), a, 0.30 * k);
-            Color gBot = Palette.Mix(Color.FromRgb(0x12, 0x15, 0x1D), a, 0.45 * k);
+            Color gTop = Palette.Mix(Colors.White, a, 0.12 * k);
+            Color gMid = Palette.Mix(Color.FromRgb(0x12, 0x15, 0x1D), a, 0.07 * k);
+            Color gBot = Palette.Mix(Color.FromRgb(0x12, 0x15, 0x1D), a, 0.11 * k);
             LinearGradientBrush glass = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(0, 1) };
             glass.GradientStops.Add(new GradientStop(Color.FromArgb(70, gTop.R, gTop.G, gTop.B), 0.0));
             glass.GradientStops.Add(new GradientStop(Color.FromArgb(120, gMid.R, gMid.G, gMid.B), 0.55));
@@ -104,9 +124,9 @@ namespace ConsoleOverlay
             glass.Freeze();
             RowBrush = glass;
             // Gris secundario: más claro y teñido con el acento (antes un gris azulado fijo que desentonaba en temas cálidos).
-            MutedBrush = Frozen(Palette.Mix(Color.FromRgb(0xC2, 0xC8, 0xD8), a, 0.20 * k));
-            PillBrush = Frozen(Palette.Mix(Color.FromRgb(0x23, 0x28, 0x38), a, 0.22 * k));
-            BadgeBrush = Frozen(Palette.Mix(Color.FromRgb(0x26, 0x2C, 0x3D), a, 0.34 * k));
+            MutedBrush = Frozen(Palette.Mix(Color.FromRgb(0xC2, 0xC8, 0xD8), a, 0.08 * k));
+            PillBrush = Frozen(Palette.Mix(Color.FromRgb(0x23, 0x28, 0x38), a, 0.10 * k));
+            BadgeBrush = Frozen(Palette.Mix(Color.FromRgb(0x26, 0x2C, 0x3D), a, 0.15 * k));
             BadgeSelBrush = Frozen(Palette.Mix(Color.FromRgb(0xE3, 0xE6, 0xF0), a, 0.12 * k));
             SelBrush = Frozen(Palette.Mix(Color.FromRgb(0xF7, 0xF8, 0xFB), a, 0.03 * k));
         }
@@ -188,7 +208,7 @@ namespace ConsoleOverlay
         private int achCacheStart = -1;
         private int achCacheEnd = -1;
         private int achCacheSel = -1;
-        private TextBlock achTabs;
+        private StackPanel achTabs;         // pestañas Todos / Conseguidos / Pendientes (pastillas)
         private readonly List<Border> badges = new List<Border>();
         private readonly List<TextBlock> rights = new List<TextBlock>();
         private readonly Grid root;
@@ -199,11 +219,24 @@ namespace ConsoleOverlay
         private TextBlock clockText;
         private StackPanel batteryHost;
         private List<BatteryInfo> lastBattery;
+        private static List<BatteryInfo> lastBatteryAll;   // última lectura de cualquier menú: el siguiente la muestra desde el primer fotograma
         private int refreshTicks;
         // Lector de la batería del mando (null = no mostrar).
         public Func<List<BatteryInfo>> BatteryProvider;
         public static List<MenuRecent> NextRecents;   // lo lee el constructor antes de construir la primera pantalla
         public List<MenuRecent> Recents;     // juegos recientes para «Cambiar a» (null = sin panel)
+        public static string NextDownload;   // texto de la píldora de descargas (lo lee el constructor)
+        public string DownloadText;          // píldora de descargas arriba a la derecha (null = no se muestra)
+        // Botón Start (≡ / Options / +) abre Descargas desde la pantalla principal (solo con Console Update Center instalado).
+        public static bool NextDownloadsKey;
+        public bool DownloadsKey;
+        public static ConfirmSpec NextConfirm;   // la pantalla que se va a abrir es una pregunta de confirmación
+        public ConfirmSpec ConfirmCard;
+        private bool cfMode;
+        private Border cfYes, cfNo;
+        private TextBlock cfYesText, cfNoText;
+        private Shapes.Path cfYesIcon, cfNoIcon;
+        public const int DownloadsChoice = 100000;  // resultado especial: «abrir Descargas»
         public IntPtr PipSource;            // ventana del juego de la que se muestra la miniatura (0 = sin miniatura)
         public bool PipLive;                // true: el juego sigue en marcha (miniatura en directo)
         private IntPtr pipThumb;
@@ -213,6 +246,12 @@ namespace ConsoleOverlay
         private Border pipFallbackHost;
         public ImageSource PipFallback;     // imagen alternativa si la miniatura sale negra (última captura o fondo del juego)
         public bool PipFallbackIsCapture;
+        // Último fotograma bueno del juego pausado, copiado de la pantalla cuando la miniatura sí tenía imagen. Al volver de otra
+        // pantalla (Descargas, Playnite) la miniatura del juego a veces sale negra: entonces se usa esta copia en lugar de la
+        // última captura. El plugin la borra al volver al juego.
+        public static ImageSource GoodFrame;
+        public static IntPtr GoodFrameFor;
+        private bool pipFromGoodFrame;
         public Func<Tuple<ImageSource, bool>> PipFallbackLoader;   // se llama solo si hace falta (imagen, es una captura)
         private bool pipKnownBlack;
         private bool pipChecked;
@@ -233,9 +272,11 @@ namespace ConsoleOverlay
         private bool achMode;
         private List<AchievementItem> ach;
         private StackPanel achPanel;
+        private UIElement achSide;           // columna de la carátula en logros (se oculta con el panel de ayuda delante)
+        private UIElement achHintsBar;       // ayudas de botones de la pantalla de logros (se ocultan con la guía en vídeo delante)
         private TextBlock achPos;
         private static readonly Dictionary<string, ImageSource> iconCache = new Dictionary<string, ImageSource>();
-        private const int AchVisible = 6;
+        private const int AchVisible = 7;
         private bool galMode;
         private List<CaptureItem> gal;
         private Grid galGrid;
@@ -276,6 +317,14 @@ namespace ConsoleOverlay
             }
             Recents = NextRecents;
             NextRecents = null;
+            DownloadText = NextDownload;
+            NextDownload = null;
+            DownloadsKey = NextDownloadsKey;
+            NextDownloadsKey = false;
+            ConfirmCard = NextConfirm;
+            NextConfirm = null;
+            quietOpen = NextQuiet;
+            NextQuiet = false;
             this.entries = entries;
             this.cancelIndex = cancelIndex;
             this.sessionProvider = sessionProvider;
@@ -301,23 +350,28 @@ namespace ConsoleOverlay
             backdropImage = new Image
             {
                 Stretch = Stretch.UniformToFill,
-                Opacity = 0.62,
-                Margin = new Thickness(-90),
+                Opacity = 1.0,
+                Margin = new Thickness(-40),
                 Effect = new System.Windows.Media.Effects.BlurEffect
                 {
-                    Radius = 42,
+                    // Desenfoque ligero: se reconoce el arte del juego (más nítido y con su color), pero no compite con el texto.
+                    Radius = 10,
                     KernelType = System.Windows.Media.Effects.KernelType.Gaussian,
                     RenderingBias = System.Windows.Media.Effects.RenderingBias.Performance
                 },
                 CacheMode = new BitmapCache()
             };
             RenderOptions.SetBitmapScalingMode(backdropImage, BitmapScalingMode.Linear);
+            backdropShift = new TranslateTransform(0, 0);
+            backdropImage.RenderTransform = backdropShift;
             root.Children.Add(backdropImage);
             Color td = tintDark;
             LinearGradientBrush shade = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 0) };
-            shade.GradientStops.Add(new GradientStop(Color.FromArgb(225, td.R, td.G, td.B), 0.0));
-            shade.GradientStops.Add(new GradientStop(Color.FromArgb(150, td.R, td.G, td.B), 0.55));
-            shade.GradientStops.Add(new GradientStop(Color.FromArgb(205, td.R, td.G, td.B), 1.0));
+            // Velo oscuro: más denso a la izquierda (tarjetas) y a la derecha (lista), más ligero en el centro, donde luce el arte.
+            shade.GradientStops.Add(new GradientStop(Color.FromArgb(200, td.R, td.G, td.B), 0.0));
+            shade.GradientStops.Add(new GradientStop(Color.FromArgb(120, td.R, td.G, td.B), 0.48));
+            shade.GradientStops.Add(new GradientStop(Color.FromArgb(205, td.R, td.G, td.B), 0.82));
+            shade.GradientStops.Add(new GradientStop(Color.FromArgb(215, td.R, td.G, td.B), 1.0));
             shade.Freeze();
             root.Children.Add(new Border { Background = shade });
             if (accent != null)
@@ -330,26 +384,15 @@ namespace ConsoleOverlay
                     RadiusX = 0.62,
                     RadiusY = 0.85
                 };
-                glow.GradientStops.Add(new GradientStop(Color.FromArgb(105, ac.R, ac.G, ac.B), 0.0));
+                glow.GradientStops.Add(new GradientStop(Color.FromArgb(55, ac.R, ac.G, ac.B), 0.0));
                 glow.GradientStops.Add(new GradientStop(Color.FromArgb(0, ac.R, ac.G, ac.B), 1.0));
                 glow.Freeze();
                 root.Children.Add(new Border { Background = glow, IsHitTestVisible = false });
             }
-            spotBrush = new RadialGradientBrush
-            {
-                Center = new Point(0.52, 0.5),
-                GradientOrigin = new Point(0.52, 0.5),
-                RadiusX = 0.30,
-                RadiusY = 0.17
-            };
-            Color sc = accent ?? Color.FromRgb(0xB4, 0xBE, 0xE6);
-            spotBrush.GradientStops.Add(new GradientStop(Color.FromArgb((byte)(accent != null ? 52 : 22), sc.R, sc.G, sc.B), 0.0));
-            spotBrush.GradientStops.Add(new GradientStop(Color.FromArgb(0, sc.R, sc.G, sc.B), 1.0));
-            spot = new Border { Background = spotBrush, IsHitTestVisible = false, Opacity = 0 };
-            root.Children.Add(spot);
+            // El foco de luz que seguía a la selección se ha quitado (se notaba como un brillo raro y animaba un degradado a pantalla completa).
             LinearGradientBrush floor = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(0, 1) };
-            floor.GradientStops.Add(new GradientStop(Color.FromArgb(0, td.R, td.G, td.B), 0.72));
-            floor.GradientStops.Add(new GradientStop(Color.FromArgb(215, td.R, td.G, td.B), 1.0));
+            floor.GradientStops.Add(new GradientStop(Color.FromArgb(0, td.R, td.G, td.B), 0.62));
+            floor.GradientStops.Add(new GradientStop(Color.FromArgb(235, td.R, td.G, td.B), 1.0));
             floor.Freeze();
             root.Children.Add(new Border { Background = floor, IsHitTestVisible = false });
             pageHost = new Grid();
@@ -357,15 +400,29 @@ namespace ConsoleOverlay
             SetBackdrop(backdrop);
             pageHost.Children.Add(BuildCanvas(title, message, cover, totalText, buttonStyle, guideEnabled));
             BuildViewer();
+            BuildAchDetail();
+            BuildAchGuide();
+            BuildGuideVideo();
+            BuildDeleteDialog();
 
             box = new Viewbox { Stretch = Stretch.Uniform };
             box.Child = root;
             Content = box;
 
             // Aparición suave solo al abrir el menú (no al cambiar de pantalla).
-            root.Opacity = 0;
+            // Al volver de Descargas el menú entra sin fundido: se pinta ya opaco fuera de pantalla (si no, el primer fotograma en
+            // pantalla sería el fondo liso y se notaría un parpadeo).
+            root.Opacity = quietOpen ? 1 : 0;
             Loaded += (s, e) =>
             {
+                // La miniatura del juego se prepara antes del primer pintado: así entra con el menú y no un instante después.
+                try
+                {
+                    UpdatePip();
+                }
+                catch
+                {
+                }
                 // Red de seguridad: si el primer fotograma no llegara, el menú entra igualmente.
                 DispatcherTimer safety = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(700) };
                 safety.Tick += (s2, e2) =>
@@ -414,6 +471,10 @@ namespace ConsoleOverlay
         }
 
         private bool revealed;
+        public bool IsRevealed { get { return revealed; } }   // el menú ya está en pantalla (no solo creado fuera de ella)
+        // El menú vuelve de otra pantalla (Descargas) y debajo ya se ve una imagen fija de él: entra sin fundido ni sonido.
+        public static bool NextQuiet;
+        private readonly bool quietOpen;
 
         // Mueve la ventana (ya pintada) a la pantalla y empieza el fundido de entrada.
         private void Reveal()
@@ -425,6 +486,11 @@ namespace ConsoleOverlay
             revealed = true;
             Left = 0;
             Top = 0;
+            if (quietOpen)
+            {
+                root.Opacity = 1;
+                return;
+            }
             UiFeedback.Play(UiFeedback.Kind.Open);
             if (!UiFeedback.Animations)
             {
@@ -514,6 +580,7 @@ namespace ConsoleOverlay
                 SetBackdrop(backdrop);
             }
             pageHost.Children.Clear();
+            pageSlide = true;
             pageHost.Children.Add(BuildCanvas(title, message, cover, totalText, buttonStyle, guideEnabled));
             RefreshTexts();
             UpdateSelection();
@@ -543,9 +610,36 @@ namespace ConsoleOverlay
                 Foreground = TextBrush,
                 VerticalAlignment = VerticalAlignment.Center
             };
+            if (!string.IsNullOrEmpty(DownloadText))
+            {
+                // Píldora informativa de descargas (Console Update Center): visible mientras hay algo descargándose.
+                StackPanel dp = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                dp.Children.Add(SmallIcon("download", Make("#38BDF8"), 30));
+                dp.Children.Add(new TextBlock
+                {
+                    Text = DownloadText,
+                    FontSize = 22,
+                    Foreground = TextBrush,
+                    Margin = new Thickness(10, 0, 0, 0),
+                    MaxWidth = 560,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+                p.Children.Add(new Border
+                {
+                    Background = Make("#240EA5E9"),
+                    BorderBrush = Make("#660EA5E9"),
+                    BorderThickness = new Thickness(2),
+                    CornerRadius = new CornerRadius(30),
+                    Padding = new Thickness(14, 4, 18, 4),
+                    Margin = new Thickness(0, 0, 36, 0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Child = dp
+                });
+            }
             p.Children.Add(batteryHost);
             p.Children.Add(clockText);
-            ShowBattery(lastBattery);
+            ShowBattery(lastBattery ?? lastBatteryAll);
             return p;
         }
 
@@ -571,6 +665,7 @@ namespace ConsoleOverlay
         private void ShowBattery(List<BatteryInfo> list)
         {
             lastBattery = list;
+            lastBatteryAll = list;
             if (batteryHost == null)
             {
                 return;
@@ -648,14 +743,213 @@ namespace ConsoleOverlay
 
         private void SetBackdrop(ImageSource backdrop)
         {
-            if (backdrop != null && !ReferenceEquals(backdropImage.Source, backdrop))
+            if (backdrop != null && !ReferenceEquals(backdropKey, backdrop))
             {
-                backdropImage.Source = backdrop;
+                backdropKey = backdrop;
+                backdropImage.Source = Desaturate(backdrop);
+            }
+        }
+
+        private ImageSource backdropKey;
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ImageSource, ImageSource> desatCache =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<ImageSource, ImageSource>();
+
+        // Fondo del juego con algo menos de color (80 %): conserva su ambiente sin teñir todo el menú de un tono.
+        // Se trabaja una vez sobre una copia de hasta 1920 px de ancho y se guarda en caché.
+        private static ImageSource Desaturate(ImageSource src)
+        {
+            try
+            {
+                ImageSource done;
+                if (desatCache.TryGetValue(src, out done))
+                {
+                    return done;
+                }
+                BitmapSource bs = src as BitmapSource;
+                if (bs == null || bs.PixelWidth < 2 || bs.PixelHeight < 2)
+                {
+                    return src;
+                }
+                double scale = Math.Min(1.0, 1920.0 / bs.PixelWidth);
+                BitmapSource small = scale < 1.0 ? new TransformedBitmap(bs, new ScaleTransform(scale, scale)) : bs;
+                FormatConvertedBitmap bgra = new FormatConvertedBitmap(small, PixelFormats.Bgra32, null, 0);
+                int w = bgra.PixelWidth, h = bgra.PixelHeight, stride = w * 4;
+                byte[] px = new byte[stride * h];
+                bgra.CopyPixels(px, stride, 0);
+                for (int i = 0; i < px.Length; i += 4)
+                {
+                    int b = px[i], g = px[i + 1], r = px[i + 2];
+                    int y = (r * 299 + g * 587 + b * 114) / 1000;
+                    // 80 % del color original: conserva el ambiente del juego sin teñir de un solo tono todo el menú.
+                    px[i] = (byte)((b * 4 + y) / 5);
+                    px[i + 1] = (byte)((g * 4 + y) / 5);
+                    px[i + 2] = (byte)((r * 4 + y) / 5);
+                }
+                WriteableBitmap wb = new WriteableBitmap(w, h, 96, 96, PixelFormats.Bgra32, null);
+                wb.WritePixels(new Int32Rect(0, 0, w, h), px, stride, 0);
+                wb.Freeze();
+                desatCache.Add(src, wb);
+                return wb;
+            }
+            catch (Exception ex)
+            {
+                logger.Info("Fondo: no se pudo suavizar el color (" + ex.Message + ")");
+                return src;
             }
         }
 
         // Tarjeta de la miniatura: a la derecha de la lista, con un margen amplio respecto a los botones.
-        private const double PipX = 1392, PipY = 360, PipW = 408, PipH = 230;
+        private const double PipX = 104, PipY = 443, PipW = 384, PipH = 216;
+        // Tamaño grande (mismo ancho que la tarjeta del juego): solo cuando debajo no hay tarjeta de música ni panel «Cambiar a».
+        private const double PipBigX = 96, PipBigY = 431, PipBigW = 700, PipBigH = 394;
+        private double pipX = PipX, pipY = PipY, pipW = PipW, pipH = PipH; // hueco actual de la miniatura (se anima)
+        private double pipFromX, pipFromY, pipFromW, pipFromH;
+        private bool pipIsBig;
+        private DispatcherTimer pipSizeTimer;
+        private DateTime pipSizeStart;
+        private const double PipSizeMs = 280;
+
+        private bool PipShouldBeBig()
+        {
+            return canvasHasGame && pipFrame != null &&
+                   !(recPanel != null && recPanel.Visibility == Visibility.Visible) &&
+                   !(musicCard != null && musicCard.Visibility == Visibility.Visible);
+        }
+
+        // Coloca el marco, la imagen alternativa, el rótulo y la miniatura de Windows en el hueco actual.
+        private void LayoutPip()
+        {
+            if (pipFrame == null)
+            {
+                return;
+            }
+            pipFrame.Width = pipW + 16;
+            pipFrame.Height = pipH + 16;
+            pipFrame.Margin = new Thickness(pipX - 8, pipY - 8, 0, 0);
+            if (pipFallbackHost != null)
+            {
+                pipFallbackHost.Width = pipW;
+                pipFallbackHost.Height = pipH;
+                pipFallbackHost.Margin = new Thickness(pipX, pipY, 0, 0);
+            }
+            if (pipLabel != null)
+            {
+                // Pequeña: el rótulo va a la derecha. Grande: debajo, en pequeño.
+                pipLabel.FontSize = pipIsBig ? 18 : 20;
+                pipLabel.Margin = pipIsBig
+                    ? new Thickness(pipX + 6, pipY + pipH + 14, 0, 0)
+                    : new Thickness(pipX + pipW + 30, pipY + pipH / 2 - 14, 0, 0);
+            }
+            try
+            {
+                PlacePipThumb();
+            }
+            catch
+            {
+            }
+        }
+
+        private void PlacePipThumb()
+        {
+            if (pipThumb == IntPtr.Zero || pipSrcW <= 0 || pipSrcH <= 0)
+            {
+                return;
+            }
+            double scale = Math.Min(pipW / pipSrcW, pipH / pipSrcH);
+            double w = pipSrcW * scale, hh = pipSrcH * scale;
+            double x = pipX + (pipW - w) / 2, y = pipY + (pipH - hh) / 2;
+            Point tl = root.TransformToVisual(this).Transform(new Point(x, y));
+            Point br = root.TransformToVisual(this).Transform(new Point(x + w, y + hh));
+            PresentationSource ps = PresentationSource.FromVisual(this);
+            double sx = ps != null ? ps.CompositionTarget.TransformToDevice.M11 : 1.0;
+            double sy = ps != null ? ps.CompositionTarget.TransformToDevice.M22 : 1.0;
+            pipRectX = (int)Math.Round(tl.X * sx);
+            pipRectY = (int)Math.Round(tl.Y * sy);
+            pipRectW = (int)Math.Round(br.X * sx) - pipRectX;
+            pipRectH = (int)Math.Round(br.Y * sy) - pipRectY;
+            DwmThumb.Place(pipThumb, pipRectX, pipRectY, pipRectX + pipRectW, pipRectY + pipRectH, true);
+        }
+
+        // Elige el tamaño de la miniatura según lo que haya debajo y pasa de uno a otro con una animación suave
+        // (crece y encoge desde su esquina, con frenado al final). Sin animaciones, cambia de golpe.
+        private void UpdatePipSize(bool animate)
+        {
+            try
+            {
+                if (pipFrame == null)
+                {
+                    return;
+                }
+                bool big = PipShouldBeBig();
+                if (big == pipIsBig && animate)
+                {
+                    return;
+                }
+                pipIsBig = big;
+                double tx = big ? PipBigX : PipX, ty = big ? PipBigY : PipY, tw = big ? PipBigW : PipW, th = big ? PipBigH : PipH;
+                if (!animate || !UiFeedback.Animations || MenuLook.Reduced || achMode || galMode || pipFrame.Visibility != Visibility.Visible)
+                {
+                    if (pipSizeTimer != null)
+                    {
+                        pipSizeTimer.Stop();
+                    }
+                    pipX = tx; pipY = ty; pipW = tw; pipH = th;
+                    LayoutPip();
+                    EnsurePipLabelShown();
+                    return;
+                }
+                pipFromX = pipX; pipFromY = pipY; pipFromW = pipW; pipFromH = pipH;
+                pipSizeStart = DateTime.UtcNow;
+                if (pipLabel != null)
+                {
+                    // El rótulo cambia de sitio: se desvanece y vuelve a aparecer al terminar.
+                    pipLabel.BeginAnimation(UIElement.OpacityProperty, null);
+                    pipLabel.Opacity = 0;
+                }
+                if (pipSizeTimer == null)
+                {
+                    pipSizeTimer = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(8) };
+                    pipSizeTimer.Tick += (s2, e2) => PipSizeTick();
+                }
+                pipSizeTimer.Start();
+            }
+            catch (Exception ex)
+            {
+                logger.Info("Miniatura: no se pudo cambiar de tamaño: " + ex.Message);
+            }
+        }
+
+        // Si no hay un cambio de tamaño en curso, el rótulo tiene que verse entero. (Al volver de otra pantalla podía quedarse
+        // transparente: el fundido de un cambio de tamaño anterior no llegaba a terminar en el rótulo nuevo.)
+        private void EnsurePipLabelShown()
+        {
+            if (pipLabel == null || (pipSizeTimer != null && pipSizeTimer.IsEnabled))
+            {
+                return;
+            }
+            pipLabel.BeginAnimation(UIElement.OpacityProperty, null);
+            pipLabel.Opacity = 1;
+        }
+
+        private void PipSizeTick()
+        {
+            double tx = pipIsBig ? PipBigX : PipX, ty = pipIsBig ? PipBigY : PipY, tw = pipIsBig ? PipBigW : PipW, th = pipIsBig ? PipBigH : PipH;
+            double k = Math.Min(1.0, (DateTime.UtcNow - pipSizeStart).TotalMilliseconds / PipSizeMs);
+            double e = 1 - Math.Pow(1 - k, 3); // frenado suave al final
+            pipX = pipFromX + (tx - pipFromX) * e;
+            pipY = pipFromY + (ty - pipFromY) * e;
+            pipW = pipFromW + (tw - pipFromW) * e;
+            pipH = pipFromH + (th - pipFromH) * e;
+            LayoutPip();
+            if (k >= 1.0)
+            {
+                pipSizeTimer.Stop();
+                if (pipLabel != null)
+                {
+                    pipLabel.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(160)));
+                }
+            }
+        }
 
         // Miniatura del juego: la compone Windows (DWM) sobre este hueco. Casi no usa CPU ni GPU.
         private void UpdatePip()
@@ -667,6 +961,11 @@ namespace ConsoleOverlay
                 {
                     HidePip();
                     return;
+                }
+                if (!PipLive && !pipUsingFallback && GoodFrame != null && GoodFrameFor == PipSource)
+                {
+                    // El juego sigue pausado desde la última vez: su imagen no ha cambiado y la copia está a la vista al instante.
+                    UseGoodFrame();
                 }
                 if (pipKnownBlack || pipUsingFallback)
                 {
@@ -691,19 +990,7 @@ namespace ConsoleOverlay
                     }
                     logger.Info("Miniatura del juego: " + pipSrcW + "x" + pipSrcH + (PipLive ? " (en directo)" : " (juego pausado)"));
                 }
-                double scale = Math.Min(PipW / pipSrcW, PipH / pipSrcH);
-                double w = pipSrcW * scale, hh = pipSrcH * scale;
-                double x = PipX + (PipW - w) / 2, y = PipY + (PipH - hh) / 2;
-                Point tl = root.TransformToVisual(this).Transform(new Point(x, y));
-                Point br = root.TransformToVisual(this).Transform(new Point(x + w, y + hh));
-                PresentationSource ps = PresentationSource.FromVisual(this);
-                double sx = ps != null ? ps.CompositionTarget.TransformToDevice.M11 : 1.0;
-                double sy = ps != null ? ps.CompositionTarget.TransformToDevice.M22 : 1.0;
-                pipRectX = (int)Math.Round(tl.X * sx);
-                pipRectY = (int)Math.Round(tl.Y * sy);
-                pipRectW = (int)Math.Round(br.X * sx) - pipRectX;
-                pipRectH = (int)Math.Round(br.Y * sy) - pipRectY;
-                DwmThumb.Place(pipThumb, pipRectX, pipRectY, pipRectX + pipRectW, pipRectY + pipRectH, true);
+                PlacePipThumb();
                 pipFrame.Visibility = Visibility.Visible;
                 pipFallbackHost.Visibility = Visibility.Collapsed;
                 SetPipLabel(PipLive ? Loc.T("● En directo") : Loc.T("Último fotograma"), PipLive ? OkBrush : MutedBrush);
@@ -740,6 +1027,7 @@ namespace ConsoleOverlay
             pipLabel.Text = text;
             pipLabel.Foreground = color;
             pipLabel.Visibility = string.IsNullOrEmpty(text) ? Visibility.Collapsed : Visibility.Visible;
+            EnsurePipLabelShown();
         }
 
         // Mira, en la pantalla, la zona donde Windows dibuja la miniatura (es lo que ve el usuario).
@@ -754,6 +1042,19 @@ namespace ConsoleOverlay
                 Point o = PointToScreen(new Point(0, 0));
                 bool black = RegionIsBlack((int)Math.Round(o.X) + pipRectX, (int)Math.Round(o.Y) + pipRectY, pipRectW, pipRectH);
                 logger.Info("Miniatura del juego: " + (black ? "se ve negra; se usa otra imagen" : "con imagen"));
+                if (!black && !PipLive)
+                {
+                    ImageSource copy = GrabRegion((int)Math.Round(o.X) + pipRectX, (int)Math.Round(o.Y) + pipRectY, pipRectW, pipRectH);
+                    if (copy != null)
+                    {
+                        GoodFrame = copy;
+                        GoodFrameFor = PipSource;
+                    }
+                }
+                if (black && GoodFrame != null && GoodFrameFor == PipSource)
+                {
+                    UseGoodFrame();
+                }
                 if (black)
                 {
                     pipKnownBlack = true;
@@ -764,6 +1065,130 @@ namespace ConsoleOverlay
             catch (Exception ex)
             {
                 logger.Info("No se pudo comprobar la miniatura: " + ex.Message);
+            }
+        }
+
+        private void UseGoodFrame()
+        {
+            PipFallback = GoodFrame;
+            PipFallbackIsCapture = false;
+            PipFallbackLoader = null;
+            pipFromGoodFrame = true;
+            pipKnownBlack = true;
+            HidePipThumb();
+        }
+
+        // Copia reducida de toda la pantalla (lo que se ve del juego en el instante de pulsar el botón, antes de que aparezca
+        // ninguna ventana del plugin). La reducción la hace Windows al copiar (StretchBlt), así que es rápida aunque la pantalla
+        // sea 4K, y no usa el hilo de la interfaz. Null si se ve negra (juegos que no dejan copiar su imagen): entonces se usa
+        // la miniatura en directo de Windows.
+        public static ImageSource GrabScreenFrame()
+        {
+            IntPtr screen = IntPtr.Zero;
+            try
+            {
+                int sw = NativeMethods.ScreenWidth(), sh = NativeMethods.ScreenHeight();
+                if (sw < 64 || sh < 64)
+                {
+                    return null;
+                }
+                double k = Math.Min(1.0, 1600.0 / sw);
+                int dw = Math.Max(1, (int)Math.Round(sw * k)), dh = Math.Max(1, (int)Math.Round(sh * k));
+                using (System.Drawing.Bitmap bmp = new System.Drawing.Bitmap(dw, dh, System.Drawing.Imaging.PixelFormat.Format32bppRgb))
+                {
+                    screen = NativeMethods.GetDC(IntPtr.Zero);
+                    if (screen == IntPtr.Zero)
+                    {
+                        return null;
+                    }
+                    using (System.Drawing.Graphics g = System.Drawing.Graphics.FromImage(bmp))
+                    {
+                        IntPtr hdc = g.GetHdc();
+                        try
+                        {
+                            NativeMethods.SetStretchBltMode(hdc, 4); // HALFTONE: reducción suave
+                            NativeMethods.StretchBlt(hdc, 0, 0, dw, dh, screen, 0, 0, sw, sh, 0x00CC0020);
+                        }
+                        finally
+                        {
+                            g.ReleaseHdc(hdc);
+                        }
+                    }
+                    System.Drawing.Imaging.BitmapData d = bmp.LockBits(new System.Drawing.Rectangle(0, 0, dw, dh),
+                        System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppRgb);
+                    try
+                    {
+                        byte[] buf = new byte[d.Stride * dh];
+                        System.Runtime.InteropServices.Marshal.Copy(d.Scan0, buf, 0, buf.Length);
+                        int total = 0, bright = 0;
+                        for (int row = 0; row < dh; row += 4)
+                        {
+                            int line = row * d.Stride;
+                            for (int col = 0; col < dw; col += 4)
+                            {
+                                int i = line + col * 4;
+                                total++;
+                                if (Math.Max(buf[i], Math.Max(buf[i + 1], buf[i + 2])) > 28)
+                                {
+                                    bright++;
+                                }
+                            }
+                        }
+                        if (total == 0 || bright < total * 0.004)
+                        {
+                            return null;
+                        }
+                        BitmapSource src = BitmapSource.Create(dw, dh, 96, 96, PixelFormats.Bgr32, null, buf, d.Stride);
+                        src.Freeze();
+                        return src;
+                    }
+                    finally
+                    {
+                        bmp.UnlockBits(d);
+                    }
+                }
+            }
+            catch
+            {
+                return null;
+            }
+            finally
+            {
+                if (screen != IntPtr.Zero)
+                {
+                    NativeMethods.ReleaseDC(IntPtr.Zero, screen);
+                }
+            }
+        }
+
+        // Copia de la pantalla de una zona (lo que se ve en la miniatura).
+        private static ImageSource GrabRegion(int x, int y, int w, int h)
+        {
+            try
+            {
+                using (System.Drawing.Bitmap bmp = new System.Drawing.Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+                {
+                    using (System.Drawing.Graphics g = System.Drawing.Graphics.FromImage(bmp))
+                    {
+                        g.CopyFromScreen(x, y, 0, 0, new System.Drawing.Size(w, h));
+                    }
+                    System.Drawing.Imaging.BitmapData d = bmp.LockBits(new System.Drawing.Rectangle(0, 0, w, h),
+                        System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                    try
+                    {
+                        BitmapSource src = BitmapSource.Create(w, h, 96, 96, PixelFormats.Bgra32, null, d.Scan0, d.Stride * h, d.Stride);
+                        src.Freeze();
+                        return src;
+                    }
+                    finally
+                    {
+                        bmp.UnlockBits(d);
+                    }
+                }
+            }
+            catch
+            {
+                return null;
             }
         }
 
@@ -842,7 +1267,7 @@ namespace ConsoleOverlay
             pipFallbackHost.Background = ib;
             pipFrame.Visibility = Visibility.Visible;
             pipFallbackHost.Visibility = Visibility.Visible;
-            SetPipLabel(PipFallbackIsCapture ? Loc.T("Última captura") : "", MutedBrush);
+            SetPipLabel(pipFromGoodFrame ? Loc.T("Último fotograma") : (PipFallbackIsCapture ? Loc.T("Última captura") : ""), MutedBrush);
         }
 
         private void HidePipThumb()
@@ -880,6 +1305,7 @@ namespace ConsoleOverlay
                                  string buttonStyle, bool guideEnabled)
         {
             bool hasGame = title != null;
+            coverShift = null;
 
             Grid canvas = new Grid { Width = 1920, Height = 1080 };
             canvas.RowDefinitions.Add(new RowDefinition { Height = new GridLength(150) });
@@ -887,7 +1313,7 @@ namespace ConsoleOverlay
             canvas.RowDefinitions.Add(new RowDefinition { Height = new GridLength(120) });
 
             // Cabecera: nombre y hora.
-            Grid header = new Grid { Margin = new Thickness(120, 56, 120, 0) };
+            Grid header = new Grid { Margin = new Thickness(96, 34, 96, 0) };
             TextBlock brand = new TextBlock
             {
                 Text = "", // sin marca: la cabecera solo muestra la hora y el estado del mando
@@ -900,76 +1326,20 @@ namespace ConsoleOverlay
             Grid.SetRow(header, 0);
             canvas.Children.Add(header);
 
-            // Cuerpo.
-            Grid body = new Grid { Margin = new Thickness(120, 0, 120, 0) };
+            // Cuerpo: solo la lista, a la derecha (la tarjeta del juego, «Cambiar a» y la miniatura van en la columna izquierda).
+            Grid body = new Grid { Margin = hasGame ? new Thickness(0, 0, 96, 0) : new Thickness(120, 0, 120, 0) };
             Grid.SetRow(body, 1);
-            if (hasGame)
-            {
-                body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(480) });
-            }
             body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-            if (hasGame)
-            {
-                StackPanel left = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-                if (cover != null)
-                {
-                    Image img = new Image
-                    {
-                        Source = cover,
-                        Stretch = Stretch.Uniform,
-                        MaxWidth = 440,
-                        MaxHeight = 560,
-                        HorizontalAlignment = HorizontalAlignment.Left
-                    };
-                    RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
-                    Border frame = new Border
-                    {
-                        CornerRadius = new CornerRadius(14),
-                        HorizontalAlignment = HorizontalAlignment.Left,
-                        Child = img,
-                        Effect = new System.Windows.Media.Effects.DropShadowEffect
-                        {
-                            BlurRadius = 40,
-                            ShadowDepth = 8,
-                            Opacity = 0.6,
-                            Color = Colors.Black
-                        }
-                    };
-                    left.Children.Add(frame);
-                }
-                left.Children.Add(new TextBlock
-                {
-                    Text = title,
-                    FontSize = 34,
-                    FontWeight = FontWeights.SemiBold,
-                    Foreground = Brushes.White,
-                    TextWrapping = TextWrapping.Wrap,
-                    MaxWidth = 440,
-                    Margin = new Thickness(0, 26, 0, 14)
-                });
-                WrapPanel chips = new WrapPanel { MaxWidth = 440, HorizontalAlignment = HorizontalAlignment.Left };
-                sessionLine = new TextBlock { FontSize = 20, Foreground = TextBrush, VerticalAlignment = VerticalAlignment.Center };
-                chips.Children.Add(Chip(sessionLine));
-                if (!string.IsNullOrEmpty(totalText))
-                {
-                    chips.Children.Add(Chip(new TextBlock { Text = totalText, FontSize = 20, Foreground = TextBrush, VerticalAlignment = VerticalAlignment.Center }));
-                }
-                left.Children.Add(chips);
-                Grid.SetColumn(left, 0);
-                body.Children.Add(left);
-            }
-
+            // Las pantallas con un texto largo encima de las filas (p. ej. Energía) mantienen el ancho de siempre.
+            listW = !string.IsNullOrEmpty(message) ? Math.Max(640, MenuLook.ListWidth) : MenuLook.ListWidth;
             StackPanel right = new StackPanel
             {
-                VerticalAlignment = VerticalAlignment.Center,
-                Width = 640,
-                HorizontalAlignment = hasGame ? HorizontalAlignment.Left : HorizontalAlignment.Center
+                VerticalAlignment = hasGame ? VerticalAlignment.Top : VerticalAlignment.Center,
+                Margin = hasGame ? new Thickness(0, 6, 0, 0) : new Thickness(0),
+                Width = listW,
+                HorizontalAlignment = hasGame ? HorizontalAlignment.Right : HorizontalAlignment.Center
             };
-            if (hasGame)
-            {
-                right.Margin = new Thickness(70, 0, 0, 0);
-            }
             if (!string.IsNullOrEmpty(message))
             {
                 right.Children.Add(new TextBlock
@@ -981,24 +1351,94 @@ namespace ConsoleOverlay
                     Margin = new Thickness(0, 0, 0, 28)
                 });
             }
+            listHost = new Canvas { Width = listW };
+            listPill = null;
             for (int i = 0; i < entries.Count; i++)
             {
-                right.Children.Add(BuildRow(i));
+                listHost.Children.Add(BuildRow(i));
             }
-            // Con muchas filas (música, administrador...) la lista no cabe en 810 px: se reduce lo justo para que se vean todas enteras.
-            double need = entries.Count * 92 + 40;
-            if (need > 800)
+            if (MenuLook.Minimal && entries.Count > 0)
             {
-                double k = Math.Max(0.7, 800 / need);
+                // La «píldora» de la selección: una sola, que se desliza de una fila a otra por detrás de las filas.
+                listPill = new Border
+                {
+                    Width = listW,
+                    CornerRadius = new CornerRadius(20),
+                    BorderThickness = new Thickness(1),
+                    BorderBrush = GlassEdge,
+                    IsHitTestVisible = false,
+                    RenderTransformOrigin = new Point(0, 0.5),
+                    RenderTransform = new ScaleTransform(1, 1)
+                };
+                listHost.Children.Insert(0, listPill);
+            }
+            double listH = ListMaxHeight();
+            listHost.Height = listH;
+            LayoutRows(false);
+            right.Children.Add(listHost);
+            // Con muchas filas (música, administrador...) la lista no cabe: se reduce lo justo para que se vean todas enteras,
+            // dejando un margen libre entre la última fila y las ayudas de botones de abajo.
+            double need = listH + (string.IsNullOrEmpty(message) ? 0 : 90) + 10;
+            if (need > 760)
+            {
+                double k = Math.Max(0.55, 760 / need);
                 right.LayoutTransform = new ScaleTransform(k, k);
             }
             spotInit = false;
-            AnimateRowsIn();
-            Grid.SetColumn(right, hasGame ? 1 : 0);
+            if (pageSlide && UiFeedback.Animations && !MenuLook.Reduced)
+            {
+                // Cambio de pantalla: la lista nueva entra deslizándose desde la derecha.
+                TranslateTransform slide = new TranslateTransform(44, 0);
+                right.RenderTransform = slide;
+                slide.BeginAnimation(TranslateTransform.XProperty,
+                    new DoubleAnimation(44, 0, TimeSpan.FromMilliseconds(300)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
+            }
+            pageSlide = false;
+            if (quietOpen && !revealed)
+            {
+                // Vuelve de Descargas: las filas ya están en su sitio (debajo se ve la imagen fija del mismo menú).
+                foreach (Border r in rows)
+                {
+                    r.Opacity = 1;
+                }
+                if (listPill != null)
+                {
+                    listPill.Opacity = 1;
+                }
+            }
+            else
+            {
+                AnimateRowsIn();
+            }
+            Grid.SetColumn(right, 0);
             body.Children.Add(right);
             canvas.Children.Add(body);
+            if (hasGame)
+            {
+                canvas.Children.Add(BuildInfoCard(title, cover, totalText));
+            }
+            cfMode = ConfirmCard != null && entries.Count == 2;
+            if (cfMode)
+            {
+                // Las dos filas siguen existiendo (no se ven): la tarjeta solo las dibuja de otra forma.
+                right.Opacity = 0;
+                right.IsHitTestVisible = false;
+                UIElement card = BuildConfirmCard(cover);
+                Grid.SetRowSpan(card, 3);
+                canvas.Children.Add(card);
+            }
 
             canvasHasGame = hasGame;
+            if (pipSizeTimer != null)
+            {
+                pipSizeTimer.Stop();
+            }
+            if (pipLabel != null)
+            {
+                pipLabel.BeginAnimation(UIElement.OpacityProperty, null);
+            }
+            pipIsBig = false;
+            pipX = PipX; pipY = PipY; pipW = PipW; pipH = PipH;
             pipFrame = null;
             pipLabel = null;
             pipFallbackHost = null;
@@ -1036,7 +1476,7 @@ namespace ConsoleOverlay
                 {
                     FontSize = 20,
                     Foreground = MutedBrush,
-                    Margin = new Thickness(PipX + 4, PipY + PipH + 20, 0, 0),
+                    Margin = new Thickness(PipX + PipW + 30, PipY + PipH / 2 - 14, 0, 0),
                     HorizontalAlignment = HorizontalAlignment.Left,
                     VerticalAlignment = VerticalAlignment.Top,
                     Visibility = Visibility.Collapsed
@@ -1058,10 +1498,10 @@ namespace ConsoleOverlay
                     Text = PadText(Loc.T("←/→ ±10 s · {L2}/{R2} volumen · {Y} aleatorio · {R3} repetir")),
                     FontSize = 17,
                     Foreground = MutedBrush,
-                    Width = PipW,
+                    Width = MusicW,
                     TextWrapping = TextWrapping.Wrap,
                     TextAlignment = TextAlignment.Center,
-                    Margin = new Thickness(PipX, MusicY + MusicH + 10, 0, 0),
+                    Margin = new Thickness(CardX, MusicY + MusicH + 10, 0, 0),
                     HorizontalAlignment = HorizontalAlignment.Left,
                     VerticalAlignment = VerticalAlignment.Top,
                     IsHitTestVisible = false,
@@ -1083,9 +1523,72 @@ namespace ConsoleOverlay
                 canvas.Children.Add(rp);
             }
 
+            UpdatePipSize(false);
+
             StackPanel hints = BuildHints(buttonStyle, guideEnabled, true);
+            if (DownloadsKey)
+            {
+                hints.Children.Insert(1, Hint(StartLabel(), Loc.T("Descargas")));
+            }
+            hints.Margin = new Thickness(96, 0, 60, 44);
+            hints.HorizontalAlignment = HorizontalAlignment.Right;
             Grid.SetRow(hints, 2);
             canvas.Children.Add(hints);
+
+            // Pie: dispositivo de audio de salida (como en consola, para saber por dónde suena).
+            if (hasGame)
+            {
+                string audioName = null;
+                try
+                {
+                    audioName = AudioMuter.DefaultAudioDeviceName();
+                }
+                catch
+                {
+                }
+                if (!audioLogged)
+                {
+                    audioLogged = true;
+                    logger.Info("Audio de salida: " + (string.IsNullOrEmpty(audioName) ? "no se pudo leer el nombre del dispositivo" : audioName));
+                }
+                if (!string.IsNullOrEmpty(audioName))
+                {
+                    // Nombre corto: sin el número de salida («3 - ») ni el fabricante entre paréntesis.
+                    string shortName = audioName;
+                    int par = shortName.IndexOf(" (", StringComparison.Ordinal);
+                    if (par > 0)
+                    {
+                        shortName = shortName.Substring(0, par);
+                    }
+                    System.Text.RegularExpressions.Match num = System.Text.RegularExpressions.Regex.Match(shortName, @"^\s*\d+\s*-\s*(.+)$");
+                    if (num.Success)
+                    {
+                        shortName = num.Groups[1].Value;
+                    }
+                    StackPanel audio = new StackPanel
+                    {
+                        Orientation = Orientation.Horizontal,
+                        HorizontalAlignment = HorizontalAlignment.Left,
+                        VerticalAlignment = VerticalAlignment.Bottom,
+                        Margin = new Thickness(100, 0, 0, 50),
+                        Opacity = 0.8,
+                        IsHitTestVisible = false
+                    };
+                    audio.Children.Add(SmallIcon("volume-2", MutedBrush, 24));
+                    audio.Children.Add(new TextBlock
+                    {
+                        Text = shortName.Trim(),
+                        FontSize = 19,
+                        Foreground = MutedBrush,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        TextTrimming = TextTrimming.CharacterEllipsis,
+                        MaxWidth = 520,
+                        Margin = new Thickness(10, 0, 0, 0)
+                    });
+                    Grid.SetRow(audio, 2);
+                    canvas.Children.Add(audio);
+                }
+            }
 
             return canvas;
         }
@@ -1094,6 +1597,7 @@ namespace ConsoleOverlay
 
         private Canvas recPanel;
         private int recFocus = -1;
+        private int recFocusDrawn = -2;    // última selección dibujada en «Cambiar a» (para animar solo cuando cambia)
         private List<Border> recTiles;
         private List<ScaleTransform> recScales;
         private List<bool> recOn;
@@ -1102,34 +1606,35 @@ namespace ConsoleOverlay
         private Canvas BuildRecentsPanel(ImageSource cover)
         {
             bool portrait = cover != null && cover.Height > cover.Width * 1.25;
-            double tw = 100, th = portrait ? 150 : 100, gap = 26, top = 66;
-            double left0 = (PipW - (3 * tw + 2 * gap)) / 2;
-            double cardH = top + th + 68 + 24 + 26;
+            double tw = portrait ? 92 : 112, th = portrait ? 138 : 112, gap = 18, top = 58;
+            double left0 = 26;
+            double textX = left0 + 3 * tw + 2 * gap + 34;
+            double cardH = top + th + 26;
             recTiles = new List<Border>();
             recScales = new List<ScaleTransform>();
             recOn = new List<bool>();
             Canvas c = new Canvas
             {
-                Width = PipW,
+                Width = MusicW,
                 Height = cardH,
-                Margin = new Thickness(PipX, MusicY - 12, 0, 0),
+                Margin = new Thickness(CardX, MusicY, 0, 0),
                 HorizontalAlignment = HorizontalAlignment.Left,
                 VerticalAlignment = VerticalAlignment.Top,
                 Visibility = Visibility.Collapsed
             };
             Border glassCard = new Border
             {
-                Width = PipW,
+                Width = MusicW,
                 Height = cardH,
-                CornerRadius = new CornerRadius(20),
+                CornerRadius = new CornerRadius(24),
                 Background = RowBrush,
                 BorderBrush = GlassEdge,
                 BorderThickness = new Thickness(1.5)
             };
             c.Children.Add(glassCard);
-            TextBlock head = new TextBlock { Text = Loc.T("Cambiar a"), FontSize = 22, Foreground = MutedBrush };
+            TextBlock head = new TextBlock { Text = Loc.T("Cambiar a").ToUpperInvariant(), FontSize = 15, FontWeight = FontWeights.Bold, Foreground = MutedBrush };
             Canvas.SetLeft(head, 26);
-            Canvas.SetTop(head, 18);
+            Canvas.SetTop(head, 20);
             c.Children.Add(head);
             for (int i = 0; i < Recents.Count && i < 3; i++)
             {
@@ -1140,9 +1645,9 @@ namespace ConsoleOverlay
                     Width = tw,
                     Height = th,
                     CornerRadius = new CornerRadius(14),
-                    BorderThickness = new Thickness(3),
+                    BorderThickness = new Thickness(2.5),
                     BorderBrush = Brushes.Transparent,
-                    Opacity = 0.78,
+                    Opacity = 0.62,
                     RenderTransformOrigin = new Point(0.5, 0.5),
                     RenderTransform = sc
                 };
@@ -1159,7 +1664,7 @@ namespace ConsoleOverlay
                     {
                         Text = r.Name,
                         Foreground = TextBrush,
-                        FontSize = 16,
+                        FontSize = 15,
                         FontWeight = FontWeights.SemiBold,
                         TextWrapping = TextWrapping.Wrap,
                         TextAlignment = TextAlignment.Center,
@@ -1176,18 +1681,22 @@ namespace ConsoleOverlay
             }
             recName = new TextBlock
             {
-                FontSize = 24,
+                FontSize = 21,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = TextBrush,
+                TextWrapping = TextWrapping.Wrap,
                 TextTrimming = TextTrimming.CharacterEllipsis,
-                Width = PipW - 52
+                MaxHeight = 54,
+                LineHeight = 26,
+                LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
+                Width = MusicW - textX - 26
             };
-            Canvas.SetLeft(recName, 26);
-            Canvas.SetTop(recName, top + th + 34);
+            Canvas.SetLeft(recName, textX);
+            Canvas.SetTop(recName, top + th / 2 - 34);
             c.Children.Add(recName);
-            recWhen = new TextBlock { FontSize = 19, Foreground = MutedBrush, Width = PipW - 52 };
-            Canvas.SetLeft(recWhen, 26);
-            Canvas.SetTop(recWhen, top + th + 68);
+            recWhen = new TextBlock { FontSize = 17, Foreground = MutedBrush, Width = MusicW - textX - 26, TextWrapping = TextWrapping.Wrap };
+            Canvas.SetLeft(recWhen, textX);
+            Canvas.SetTop(recWhen, top + th / 2 + 24);
             c.Children.Add(recWhen);
             recPanel = c;
             return c;
@@ -1203,19 +1712,41 @@ namespace ConsoleOverlay
         {
             if (recPanel == null)
             {
+                UpdatePipSize(true);
                 return;
             }
+            // Solo al enfocar «Finalizar juego»: el resto del tiempo el hueco es de la miniatura y de la música (pantalla más limpia).
             bool show = IsEndRow();
-            if (!show)
+            if (!IsEndRow())
             {
                 recFocus = -1;
             }
+            bool wasShown = recPanel.Visibility == Visibility.Visible;
             recPanel.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
             if (musicCard != null)
             {
                 musicCard.Visibility = show ? Visibility.Collapsed : (MusicWatcher.Instance.Current.HasSession ? Visibility.Visible : Visibility.Collapsed);
             }
-            double big = recTiles.Count > 0 && recTiles[0].Height > 120 ? 1.12 : 1.16;
+            if (show && !wasShown)
+            {
+                // El panel entra con un fundido que empieza cuando la miniatura ya ha encogido casi del todo (no se pisan).
+                bool wasBig = pipIsBig;
+                recPanel.BeginAnimation(UIElement.OpacityProperty, null);
+                if (UiFeedback.Animations && !MenuLook.Reduced)
+                {
+                    recPanel.Opacity = 0;
+                    recPanel.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(180))
+                    {
+                        BeginTime = TimeSpan.FromMilliseconds(wasBig ? 170 : 0)
+                    });
+                }
+                else
+                {
+                    recPanel.Opacity = 1;
+                }
+            }
+            UpdatePipSize(true);
+            double big = recTiles.Count > 0 && recTiles[0].Height > 120 ? 1.10 : 1.13;
             for (int i = 0; i < recTiles.Count; i++)
             {
                 bool f = i == recFocus;
@@ -1224,16 +1755,22 @@ namespace ConsoleOverlay
                     continue;
                 }
                 recOn[i] = f;
-                recTiles[i].BorderBrush = f ? Brushes.White : Brushes.Transparent;
+                // Elegido: crece con un pequeño rebote, se ilumina y lleva un halo blanco suave. Los demás se apagan un poco.
+                recTiles[i].BorderBrush = f ? new SolidColorBrush(Color.FromArgb(235, 255, 255, 255)) : Brushes.Transparent;
+                recTiles[i].Effect = f
+                    ? new System.Windows.Media.Effects.DropShadowEffect { Color = Colors.White, BlurRadius = 26, ShadowDepth = 0, Opacity = 0.45 }
+                    : new System.Windows.Media.Effects.DropShadowEffect { Color = Colors.Black, BlurRadius = 14, ShadowDepth = 3, Opacity = 0.35 };
+                Panel.SetZIndex(recTiles[i], f ? 2 : 1);
                 double sTo = f ? big : 1.0;
-                double oTo = f ? 1.0 : 0.78;
-                if (UiFeedback.Animations)
+                double oTo = recFocus >= 0 ? (f ? 1.0 : 0.5) : 0.62;
+                if (UiFeedback.Animations && !MenuLook.Reduced)
                 {
-                    TimeSpan t = TimeSpan.FromMilliseconds(150);
-                    CubicEase ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+                    TimeSpan t = TimeSpan.FromMilliseconds(f ? 220 : 160);
+                    IEasingFunction ease = f ? (IEasingFunction)new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.35 }
+                                             : new CubicEase { EasingMode = EasingMode.EaseOut };
                     recScales[i].BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(sTo, t) { EasingFunction = ease });
                     recScales[i].BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(sTo, t) { EasingFunction = ease });
-                    recTiles[i].BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(oTo, t) { EasingFunction = ease });
+                    recTiles[i].BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(oTo, TimeSpan.FromMilliseconds(180)));
                 }
                 else
                 {
@@ -1245,6 +1782,31 @@ namespace ConsoleOverlay
                     recTiles[i].Opacity = oTo;
                 }
             }
+            bool focusChanged = recFocus != recFocusDrawn;
+            recFocusDrawn = recFocus;
+            // Al entrar o salir del panel cambia el brillo de los no elegidos: se reajustan todos.
+            for (int i = 0; i < recTiles.Count && focusChanged; i++)
+            {
+                if (i == recFocus)
+                {
+                    continue;
+                }
+                double want = recFocus >= 0 ? 0.5 : 0.62;
+                if (Math.Abs(recTiles[i].Opacity - want) > 0.01 && !(UiFeedback.Animations && !MenuLook.Reduced))
+                {
+                    recTiles[i].Opacity = want;
+                }
+                else if (UiFeedback.Animations && !MenuLook.Reduced)
+                {
+                    recTiles[i].BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(want, TimeSpan.FromMilliseconds(180)));
+                }
+            }
+            // El nombre aparece con un fundido corto al cambiar.
+            if (focusChanged && UiFeedback.Animations && !MenuLook.Reduced)
+            {
+                recName.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.2, 1, TimeSpan.FromMilliseconds(180)));
+                recWhen.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.2, 1, TimeSpan.FromMilliseconds(220)));
+            }
             if (recFocus >= 0 && recFocus < Recents.Count)
             {
                 recName.Text = Recents[recFocus].Name;
@@ -1253,7 +1815,7 @@ namespace ConsoleOverlay
             }
             else
             {
-                recName.Text = Loc.T("→ elegir otro juego");
+                recName.Text = Loc.T("← elegir otro juego");
                 recName.Foreground = MutedBrush;
                 recWhen.Text = "";
             }
@@ -1276,7 +1838,7 @@ namespace ConsoleOverlay
         private Shapes.Path musicPlayIcon;
         private BitmapSource musicArtShown;
         private bool musicHooked;
-        private const double MusicY = 690, MusicH = 172;
+        private const double MusicY = 712, MusicH = 172, MusicW = CardW;
         private static readonly Brush MusicGreen = Make("#22C55E");
         private Brush musicAccent;
         private Color? musicAccentFor;
@@ -1382,9 +1944,9 @@ namespace ConsoleOverlay
             }
             musicCard = new Border
             {
-                Width = PipW,
+                Width = MusicW,
                 Height = MusicH,
-                Margin = new Thickness(PipX, MusicY, 0, 0),
+                Margin = new Thickness(CardX, MusicY, 0, 0),
                 HorizontalAlignment = HorizontalAlignment.Left,
                 VerticalAlignment = VerticalAlignment.Top,
                 CornerRadius = new CornerRadius(20),
@@ -1485,11 +2047,17 @@ namespace ConsoleOverlay
                 IsHitTestVisible = false,
                 Visibility = Visibility.Collapsed
             };
-            LinearGradientBrush fade = new LinearGradientBrush(Color.FromArgb(255, 0, 0, 0), Color.FromArgb(0, 0, 0, 0), new Point(1, 0), new Point(0.15, 0.95));
+            // Máscara circular: el centro del logo se ve y los bordes se funden. Así no queda la franja recta del fondo cuadrado
+            // que traen algunos iconos (el de Spotify es un cuadrado verde).
+            RadialGradientBrush fade = new RadialGradientBrush { Center = new Point(0.5, 0.5), GradientOrigin = new Point(0.5, 0.5), RadiusX = 0.5, RadiusY = 0.5 };
+            fade.GradientStops.Add(new GradientStop(Color.FromArgb(255, 0, 0, 0), 0));
+            fade.GradientStops.Add(new GradientStop(Color.FromArgb(255, 0, 0, 0), 0.5));
+            fade.GradientStops.Add(new GradientStop(Color.FromArgb(0, 0, 0, 0), 0.92));
+            fade.GradientStops.Add(new GradientStop(Color.FromArgb(0, 0, 0, 0), 1));
             fade.Freeze();
             musicMark.OpacityMask = fade;
             RenderOptions.SetBitmapScalingMode(musicMark, BitmapScalingMode.HighQuality);
-            Grid cardRoot = new Grid { Clip = new RectangleGeometry(new Rect(0, 0, PipW - 3, MusicH - 3), 18.5, 18.5) };
+            Grid cardRoot = new Grid { Clip = new RectangleGeometry(new Rect(0, 0, MusicW - 3, MusicH - 3), 18.5, 18.5) };
             cardRoot.Children.Add(musicMark);
             cardRoot.Children.Add(col);
             musicCard.Child = cardRoot;
@@ -1523,6 +2091,7 @@ namespace ConsoleOverlay
             }
             MusicInfo m = MusicWatcher.Instance.Current;
             musicCard.Visibility = m.HasSession && MusicRowLive() && !(recPanel != null && recPanel.Visibility == Visibility.Visible) ? Visibility.Visible : Visibility.Collapsed;
+            UpdatePipSize(true);
             if (!m.HasSession)
             {
                 return;
@@ -1594,7 +2163,7 @@ namespace ConsoleOverlay
             double pos = m.PositionNow();
             musicCur.Text = m.DurationSec > 0 ? FormatTime(pos) : "";
             musicDur.Text = m.DurationSec > 0 ? FormatTime(m.DurationSec) : "";
-            musicFill.Width = m.DurationSec > 0 ? Math.Max(0, Math.Min(1, pos / m.DurationSec)) * (PipW - 28) : 0;
+            musicFill.Width = m.DurationSec > 0 ? Math.Max(0, Math.Min(1, pos / m.DurationSec)) * (MusicW - 28) : 0;
         }
 
         private bool MusicRowLive()
@@ -1620,8 +2189,8 @@ namespace ConsoleOverlay
                     // Nota de siempre: se crea de nuevo (reutilizar el elemento anterior da error de «ya tiene padre»).
                     Shapes.Path np = MakeIcon(entries[i].Glyph);
                     vb.Child = null;
-                    vb.Width = 32;
-                    vb.Height = 32;
+                    vb.Width = IconSz(entries[i]);
+                    vb.Height = IconSz(entries[i]);
                     vb.Child = new Canvas { Width = 24, Height = 24, Children = { np } };
                     if (i < icons.Count)
                     {
@@ -1629,7 +2198,7 @@ namespace ConsoleOverlay
                     }
                     entries[i].PlateBrush = null;
                     badges[i].Clip = null;
-                    badges[i].Tag = ActionColor(entries[i].Glyph);
+                    badges[i].Tag = RowColor(entries[i]);
                     return;
                 }
                 if (!AppIcon.IsFullBleed(img))
@@ -1643,13 +2212,14 @@ namespace ConsoleOverlay
                 {
                     entries[i].PlateBrush = Brushes.Transparent;
                 }
-                Image im = new Image { Source = img, Width = 56, Height = 56, Stretch = Stretch.Uniform };
+                double bsz = BadgeSz(entries[i]);
+                Image im = new Image { Source = img, Width = bsz, Height = bsz, Stretch = Stretch.Uniform };
                 RenderOptions.SetBitmapScalingMode(im, BitmapScalingMode.HighQuality);
                 vb.Child = null;
-                vb.Width = 56;
-                vb.Height = 56;
+                vb.Width = bsz;
+                vb.Height = bsz;
                 vb.Child = im;
-                badges[i].Clip = new RectangleGeometry(new Rect(0, 0, 56, 56), 16, 16);
+                badges[i].Clip = new RectangleGeometry(new Rect(0, 0, bsz, bsz), 16 * bsz / 56, 16 * bsz / 56);
                 if (accent.HasValue)
                 {
                     SolidColorBrush ab = new SolidColorBrush(accent.Value);
@@ -1756,7 +2326,22 @@ namespace ConsoleOverlay
         }
 
         // Pie con las ayudas de botones.
-        private StackPanel BuildHints(string buttonStyle, bool guideEnabled, bool showAccept)
+        private string YLabel()
+        {
+            if (string.Equals(buttonStyle, "PlayStation", StringComparison.OrdinalIgnoreCase))
+            {
+                return "△";
+            }
+            return string.Equals(buttonStyle, "Nintendo", StringComparison.OrdinalIgnoreCase) ? "X" : "Y";
+        }
+
+        // Botón Start según el mando: ≡ (Xbox y PlayStation: Menú / Options) o + (Nintendo).
+        private string StartLabel()
+        {
+            return string.Equals(buttonStyle, "Nintendo", StringComparison.OrdinalIgnoreCase) ? "+" : "≡";
+        }
+
+        private StackPanel BuildHints(string buttonStyle, bool guideEnabled, bool showAccept, bool showDelete = false)
         {
             StackPanel hints = new StackPanel
             {
@@ -1783,6 +2368,10 @@ namespace ConsoleOverlay
             {
                 hints.Children.Add(Hint(accept, Loc.T("Seleccionar")));
             }
+            if (showDelete)
+            {
+                hints.Children.Add(Hint(YLabel(), Loc.T("Borrar")));
+            }
             hints.Children.Add(Hint(back, Loc.T("Volver")));
             if (guideEnabled)
             {
@@ -1792,9 +2381,44 @@ namespace ConsoleOverlay
         }
 
         // Pantalla de logros (lista tipo PS5, con ventana de 6 filas alrededor de la selección).
+        private string achTitleKeep;
+        private ImageSource achCoverKeep;
+        private ImageSource achBackdropKeep;
+
+        public bool InAchievements { get { return achMode && !done; } }
+
+        // Llegó una lista nueva de logros con la pantalla abierta (p. ej. un desbloqueo en vivo): se vuelve a pintar manteniendo
+        // el filtro y, si se indica, se coloca el cursor en el logro nuevo (que sale con el resalte dorado).
+        public void RefreshAchievements(List<AchievementItem> list, string summary, double fraction, string focusApi)
+        {
+            if (!achMode || done || list == null || achTitleKeep == null)
+            {
+                return;
+            }
+            int keep = achFilter;
+            SetAchievements(achTitleKeep, summary, fraction, list, achCoverKeep, achBackdropKeep);
+            if (keep != 0)
+            {
+                achFilter = keep;
+                ApplyAchFilter();
+            }
+            if (!string.IsNullOrEmpty(focusApi) && ach != null)
+            {
+                int idx = ach.FindIndex(a => a.Api == focusApi);
+                if (idx >= 0)
+                {
+                    selected = idx;
+                    UpdateSelection();
+                }
+            }
+        }
+
         public void SetAchievements(string title, string summary, double fraction, List<AchievementItem> list,
                                     ImageSource cover, ImageSource backdrop)
         {
+            achTitleKeep = title;
+            achCoverKeep = cover;
+            achBackdropKeep = backdrop;
             HidePip();
             achMode = true;
             galMode = false;
@@ -1842,26 +2466,31 @@ namespace ConsoleOverlay
             canvas.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             canvas.RowDefinitions.Add(new RowDefinition { Height = new GridLength(120) });
 
-            Grid header = new Grid { Margin = new Thickness(120, 56, 120, 0) };
-            header.Children.Add(new TextBlock
+            Grid header = new Grid { Margin = new Thickness(96, 56, 96, 0) };
+            StackPanel headTitle = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            headTitle.Children.Add(new TextBlock { Text = Loc.T("Logros"), FontSize = 44, FontWeight = FontWeights.Bold, Foreground = Brushes.White, VerticalAlignment = VerticalAlignment.Bottom });
+            int gotAll = achAll != null ? achAll.Count(x => x.Unlocked) : 0;
+            headTitle.Children.Add(new TextBlock
             {
-                Text = Loc.T("Logros"),
-                FontSize = 24,
+                Text = achAll != null ? gotAll + " / " + achAll.Count : "",
+                FontSize = 28,
                 Foreground = MutedBrush,
-                VerticalAlignment = VerticalAlignment.Center
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Margin = new Thickness(24, 0, 0, 5)
             });
+            header.Children.Add(headTitle);
             header.Children.Add(BuildHeaderRight());
             Grid.SetRow(header, 0);
             canvas.Children.Add(header);
             sessionLine = null;
 
-            Grid body = new Grid { Margin = new Thickness(120, 0, 120, 0) };
+            Grid body = new Grid { Margin = new Thickness(96, 0, 96, 0) };
             Grid.SetRow(body, 1);
-            body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(420) });
+            body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(800) });
             body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
             // Carátula, título, resumen y barra comparten el mismo eje: todo centrado en una columna de 360.
-            StackPanel left = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Width = 360, HorizontalAlignment = HorizontalAlignment.Left };
+            StackPanel left = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Width = 360, HorizontalAlignment = HorizontalAlignment.Center };
             if (cover != null)
             {
                 Image img = new Image { Source = cover, Stretch = Stretch.Uniform, MaxWidth = 360, MaxHeight = 440, HorizontalAlignment = HorizontalAlignment.Center };
@@ -1901,17 +2530,18 @@ namespace ConsoleOverlay
             double f = Math.Max(0, Math.Min(1, fraction));
             track.Children.Add(new Border
             {
-                Background = Brushes.White,
+                Background = new LinearGradientBrush(Color.FromRgb(0xF5, 0xC5, 0x42), Color.FromRgb(0xE8, 0xA3, 0x17), 0),
                 CornerRadius = new CornerRadius(5),
                 Width = Math.Max(10, 360 * f),
                 HorizontalAlignment = HorizontalAlignment.Left,
                 Visibility = f > 0 ? Visibility.Visible : Visibility.Collapsed
             });
             left.Children.Add(track);
-            Grid.SetColumn(left, 0);
+            Grid.SetColumn(left, 1);
+            achSide = left;
             body.Children.Add(left);
 
-            Grid right = new Grid { VerticalAlignment = VerticalAlignment.Center, Width = 1020, HorizontalAlignment = HorizontalAlignment.Left };
+            Grid right = new Grid { VerticalAlignment = VerticalAlignment.Center, Width = 800, HorizontalAlignment = HorizontalAlignment.Left };
             right.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             right.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             achPos = new TextBlock
@@ -1921,13 +2551,13 @@ namespace ConsoleOverlay
                 HorizontalAlignment = HorizontalAlignment.Right,
                 Margin = new Thickness(0, 0, 4, 10)
             };
-            // Altura fija de una página completa (6 filas de 114 + 10): con menos logros (filtros) la cabecera no se mueve.
-            achPanel = new StackPanel { MinHeight = AchVisible * 124 };
+            // Altura fija de una página completa (7 filas de 96 + 10): con menos logros (filtros) la cabecera no se mueve.
+            achPanel = new StackPanel { MinHeight = AchVisible * 106 };
             Grid.SetRow(achPanel, 1);
-            achTabs = new TextBlock
+            achTabs = new StackPanel
             {
-                FontSize = 24,
-                Margin = new Thickness(4, 0, 0, 10),
+                Orientation = Orientation.Horizontal,
+                Margin = new Thickness(0, 0, 0, 12),
                 HorizontalAlignment = HorizontalAlignment.Left,
                 VerticalAlignment = VerticalAlignment.Bottom
             };
@@ -1945,34 +2575,37 @@ namespace ConsoleOverlay
             StackPanel counts = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
-                HorizontalAlignment = HorizontalAlignment.Right,
-                VerticalAlignment = VerticalAlignment.Bottom,
-                Margin = new Thickness(0, 0, 120, 6)
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 22, 0, 0)
             };
             for (int t = 3; t >= 0; t--)
             {
-                counts.Children.Add(TrophyIcon(t, true, false, 30));
+                counts.Children.Add(TrophyIcon(t, true, false, 48));
                 counts.Children.Add(new TextBlock
                 {
                     Text = got[t].ToString(),
-                    FontSize = 22,
+                    FontSize = 24,
+                    FontWeight = FontWeights.SemiBold,
                     Foreground = TextBrush,
                     VerticalAlignment = VerticalAlignment.Center,
-                    Margin = new Thickness(4, 0, 16, 0)
+                    Margin = new Thickness(6, 0, t == 0 ? 0 : 22, 0)
                 });
             }
-            achHead.Children.Add(counts);
+            left.Children.Add(counts);
             achHead.Children.Add(achPos);
             Grid.SetRow(achHead, 0);
             right.Children.Add(achHead);
             right.Children.Add(achPanel);
-            Grid.SetColumn(right, 1);
+            Grid.SetColumn(right, 0);
             body.Children.Add(right);
             canvas.Children.Add(body);
 
             StackPanel hints = BuildHints(buttonStyle, guideEnabled, false);
+            hints.Margin = new Thickness(96, 0, 60, 44);
+            hints.HorizontalAlignment = HorizontalAlignment.Right;
             Grid.SetRow(hints, 2);
             canvas.Children.Add(hints);
+            achHintsBar = hints;
             return canvas;
         }
 
@@ -2019,29 +2652,31 @@ namespace ConsoleOverlay
             canvas.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             canvas.RowDefinitions.Add(new RowDefinition { Height = new GridLength(120) });
 
-            Grid header = new Grid { Margin = new Thickness(120, 56, 120, 0) };
-            header.Children.Add(new TextBlock
+            // Cabecera como la de Logros: título grande y, al lado, el recuento.
+            Grid header = new Grid { Margin = new Thickness(128, 56, 96, 0) };
+            StackPanel galTitle = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            galTitle.Children.Add(new TextBlock { Text = Loc.T("Capturas"), FontSize = 44, FontWeight = FontWeights.Bold, Foreground = Brushes.White, VerticalAlignment = VerticalAlignment.Bottom });
+            if (!string.IsNullOrEmpty(summary))
             {
-                Text = Loc.T("Capturas"),
-                FontSize = 24,
-                Foreground = MutedBrush,
-                VerticalAlignment = VerticalAlignment.Center
-            });
+                galTitle.Children.Add(new TextBlock { Text = summary, FontSize = 28, Foreground = MutedBrush, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(24, 0, 0, 5) });
+            }
+            header.Children.Add(galTitle);
             header.Children.Add(BuildHeaderRight());
             Grid.SetRow(header, 0);
             canvas.Children.Add(header);
 
             StackPanel body = new StackPanel { Margin = new Thickness(120, 0, 120, 0), VerticalAlignment = VerticalAlignment.Center };
             Grid top = new Grid { Margin = new Thickness(8, 0, 8, 12) };
+            // Debajo, el juego (el recuento ya va en la cabecera).
             top.Children.Add(new TextBlock
             {
-                Text = (title ?? "") + (string.IsNullOrEmpty(summary) ? "" : "  ·  " + summary),
-                FontSize = 26,
-                Foreground = TextBrush,
+                Text = title ?? "",
+                FontSize = 24,
+                Foreground = MutedBrush,
                 FontWeight = FontWeights.SemiBold
             });
             // Alineado con el borde derecho del contenido (mismo margen de 120 que la cabecera y las ayudas) y con la línea de las ayudas.
-            galPos = new TextBlock { FontSize = 22, Foreground = MutedBrush, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 120, 50) };
+            galPos = new TextBlock { FontSize = 22, Foreground = MutedBrush, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(128, 0, 0, 50) };
             body.Children.Add(top);
 
             galGrid = new Grid { HorizontalAlignment = HorizontalAlignment.Left };
@@ -2057,7 +2692,9 @@ namespace ConsoleOverlay
             Grid.SetRow(body, 1);
             canvas.Children.Add(body);
 
-            StackPanel hints = BuildHints(buttonStyle, guideEnabled, true);
+            StackPanel hints = BuildHints(buttonStyle, guideEnabled, true, true);
+            hints.Margin = new Thickness(120, 0, 84, 44);
+            hints.HorizontalAlignment = HorizontalAlignment.Right;
             Grid bottom = new Grid();
             bottom.Children.Add(hints);
             bottom.Children.Add(galPos);
@@ -2299,6 +2936,201 @@ namespace ConsoleOverlay
             UpdateSelection();
         }
 
+        // ---------------- Borrar una captura o un clip (a la Papelera de reciclaje, con confirmación) ----------------
+
+        private Grid delOverlay;
+        private TextBlock delTitle, delBody, delCancelText, delOkText;
+        private Border delCancelBtn, delOkBtn;
+        private bool delConfirm;
+        private bool delFocusOk;
+        private bool delFailed;
+        private bool delHiddenVideo;   // el vídeo (mpv) se pinta por encima de todo: se oculta mientras se ve el diálogo
+
+        private void BuildDeleteDialog()
+        {
+            delOverlay = new Grid { Background = new SolidColorBrush(Color.FromArgb(215, 5, 6, 9)), Visibility = Visibility.Collapsed };
+            StackPanel card = new StackPanel { Width = 820 };
+            delTitle = new TextBlock { FontSize = 38, FontWeight = FontWeights.SemiBold, Foreground = Brushes.White, TextWrapping = TextWrapping.Wrap };
+            delBody = new TextBlock { FontSize = 24, Foreground = MutedBrush, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 14, 0, 34) };
+            StackPanel buttons = new StackPanel { Orientation = Orientation.Horizontal };
+            delCancelText = new TextBlock { FontSize = 26, FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            delOkText = new TextBlock { FontSize = 26, FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            delCancelBtn = new Border { Width = 260, Height = 76, CornerRadius = new CornerRadius(20), Child = delCancelText, Cursor = Cursors.Hand };
+            delOkBtn = new Border { Width = 260, Height = 76, CornerRadius = new CornerRadius(20), Margin = new Thickness(20, 0, 0, 0), Child = delOkText, Cursor = Cursors.Hand };
+            delCancelBtn.MouseLeftButtonUp += (s, e) => { delFocusOk = false; HandleDeleteDialog("accept"); };
+            delOkBtn.MouseLeftButtonUp += (s, e) => { delFocusOk = true; HandleDeleteDialog("accept"); };
+            buttons.Children.Add(delCancelBtn);
+            buttons.Children.Add(delOkBtn);
+            card.Children.Add(delTitle);
+            card.Children.Add(delBody);
+            card.Children.Add(buttons);
+            Border panel = new Border
+            {
+                Background = Make("#F2151922"),
+                BorderBrush = GlassEdge,
+                BorderThickness = new Thickness(1.5),
+                CornerRadius = new CornerRadius(26),
+                Padding = new Thickness(54, 44, 54, 46),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = card
+            };
+            delOverlay.Children.Add(panel);
+            root.Children.Add(delOverlay);
+        }
+
+        private void PaintDeleteDialog()
+        {
+            // La opción enfocada va clara; «Borrar» enfocada va en rojo.
+            Brush idle = Make("#2A3040");
+            delCancelText.Text = delFailed ? Loc.T("Entendido") : Loc.T("Cancelar");
+            delOkText.Text = Loc.T("Borrar");
+            delOkBtn.Visibility = delFailed ? Visibility.Collapsed : Visibility.Visible;
+            bool okOn = delFocusOk && !delFailed;
+            delCancelBtn.Background = okOn ? idle : SelBrush;
+            delCancelText.Foreground = okOn ? Brushes.White : SelTextBrush;
+            delOkBtn.Background = okOn ? Make("#E5484D") : idle;
+            delOkText.Foreground = Brushes.White;
+        }
+
+        private void AskDelete()
+        {
+            if (gal == null || gal.Count == 0 || selected < 0 || selected >= gal.Count || delOverlay == null)
+            {
+                return;
+            }
+            CaptureItem item = gal[selected];
+            delFailed = false;
+            delFocusOk = false;   // por defecto, «Cancelar»: un toque de más no borra nada
+            delTitle.Text = item.IsVideo ? Loc.T("¿Borrar este clip?") : Loc.T("¿Borrar esta captura?");
+            delBody.Text = Loc.T("Se enviará a la Papelera de reciclaje.") + "\n" + item.Name;
+            delConfirm = true;
+            HideVideoForDialog();
+            delOverlay.Visibility = Visibility.Visible;
+            PaintDeleteDialog();
+        }
+
+        private void HideVideoForDialog()
+        {
+            try
+            {
+                if (viewing && viewMedia != null && viewMedia.Visibility == Visibility.Visible)
+                {
+                    viewMedia.Pause();
+                    mediaPlaying = false;
+                    viewMedia.Visibility = Visibility.Collapsed;
+                    delHiddenVideo = true;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private void CloseDeleteDialog()
+        {
+            delConfirm = false;
+            delFailed = false;
+            if (delHiddenVideo)
+            {
+                delHiddenVideo = false;
+                if (viewing && viewMedia != null)
+                {
+                    viewMedia.Visibility = Visibility.Visible;
+                }
+            }
+            if (delOverlay != null)
+            {
+                delOverlay.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        private void HandleDeleteDialog(string action)
+        {
+            switch (action)
+            {
+                case "left":
+                case "right":
+                    if (!delFailed)
+                    {
+                        delFocusOk = action == "right";
+                        PaintDeleteDialog();
+                    }
+                    break;
+                case "accept":
+                    if (delFailed || !delFocusOk)
+                    {
+                        CloseDeleteDialog();
+                    }
+                    else
+                    {
+                        DoDelete();
+                    }
+                    break;
+                case "cancel":
+                case "close":
+                    CloseDeleteDialog();
+                    break;
+            }
+        }
+
+        private void DoDelete()
+        {
+            if (gal == null || selected < 0 || selected >= gal.Count)
+            {
+                CloseDeleteDialog();
+                return;
+            }
+            CaptureItem item = gal[selected];
+            bool wasViewing = viewing;
+            if (wasViewing)
+            {
+                CloseViewer(); // suelta el archivo (un clip en reproducción lo tiene abierto)
+            }
+            string err = null;
+            bool ok = false;
+            for (int attempt = 0; attempt < 4 && !ok; attempt++)
+            {
+                ok = RecycleBin.Delete(item.Path, out err);
+                if (!ok)
+                {
+                    System.Threading.Thread.Sleep(150);
+                }
+            }
+            if (!ok)
+            {
+                logger.Warn("Galería: no se pudo borrar " + item.Name + " (" + err + ")");
+                if (wasViewing)
+                {
+                    OpenViewer();
+                    HideVideoForDialog();
+                }
+                delFailed = true;
+                delBody.Text = Loc.T("No se pudo borrar el archivo. Puede que esté en uso.");
+                PaintDeleteDialog();
+                return;
+            }
+            logger.Info("Galería: " + (item.IsVideo ? "clip" : "captura") + " enviado a la Papelera: " + item.Name);
+            thumbCache.Remove(item.Path);
+            durCache.Remove(item.Path);
+            gal.Remove(item); // es la misma lista que guarda el plugin: la cuenta del menú se actualiza sola
+            CloseDeleteDialog();
+            if (gal.Count == 0)
+            {
+                Cancel();
+                return;
+            }
+            selected = Math.Min(selected, gal.Count - 1);
+            if (wasViewing)
+            {
+                OpenViewer();
+            }
+            else
+            {
+                UpdateSelection();
+            }
+        }
+
         // ---------------- Visor (imagen o clip a pantalla completa) ----------------
 
         // Sustituye {A} {X} {Y} {L1} {R1} {L2} {R2} {R3} por los nombres de botón del estilo elegido (Xbox, PlayStation o Nintendo).
@@ -2308,16 +3140,16 @@ namespace ConsoleOverlay
             {
                 return t;
             }
-            string a = "A", x = "X", y = "Y", l1 = "LB", r1 = "RB", l2 = "LT", r2 = "RT", r3 = "RS";
+            string a = "A", b = "B", x = "X", y = "Y", l1 = "LB", r1 = "RB", l2 = "LT", r2 = "RT", r3 = "RS";
             if (string.Equals(buttonStyle, "PlayStation", StringComparison.OrdinalIgnoreCase))
             {
-                a = "✕"; x = "□"; y = "△"; l1 = "L1"; r1 = "R1"; l2 = "L2"; r2 = "R2"; r3 = "R3";
+                a = "✕"; b = "○"; x = "□"; y = "△"; l1 = "L1"; r1 = "R1"; l2 = "L2"; r2 = "R2"; r3 = "R3";
             }
             else if (string.Equals(buttonStyle, "Nintendo", StringComparison.OrdinalIgnoreCase))
             {
-                a = "B"; x = "Y"; y = "X"; l1 = "L"; r1 = "R"; l2 = "ZL"; r2 = "ZR"; r3 = "R3";
+                a = "B"; b = "A"; x = "Y"; y = "X"; l1 = "L"; r1 = "R"; l2 = "ZL"; r2 = "ZR"; r3 = "R3";
             }
-            return t.Replace("{A}", a).Replace("{X}", x).Replace("{Y}", y).Replace("{L1}", l1).Replace("{R1}", r1)
+            return t.Replace("{A}", a).Replace("{B}", b).Replace("{X}", x).Replace("{Y}", y).Replace("{L1}", l1).Replace("{R1}", r1)
                     .Replace("{L2}", l2).Replace("{R2}", r2).Replace("{R3}", r3);
         }
 
@@ -2442,7 +3274,8 @@ namespace ConsoleOverlay
             {
                 viewImg.Source = null;
                 viewMedia.Visibility = Visibility.Visible;
-                viewHint.Text = Loc.T("◀ ▶ Retroceder / adelantar 10 s     ▲ ▼ Clip anterior / siguiente     {0} Pausa / Reanudar     {1} Cerrar", acc, back);
+                viewHint.Text = Loc.T("◀ ▶ Retroceder / adelantar 10 s     ▲ ▼ Clip anterior / siguiente     {0} Pausa / Reanudar     {1} Cerrar", acc, back)
+                                + "     " + Loc.T("{0} Borrar", YLabel());
                 try
                 {
                     // El audio del clip sale de mpv (otro proceso): Playnite se queda silenciado.
@@ -2462,7 +3295,7 @@ namespace ConsoleOverlay
                 viewMedia.Visibility = Visibility.Collapsed;
                 viewMedia.Source = null;
                 SetClipAudio(false);
-                viewHint.Text = Loc.T("◀ ▶ Cambiar     {0} Cerrar", back);
+                viewHint.Text = Loc.T("◀ ▶ Cambiar     {0} Cerrar", back) + "     " + Loc.T("{0} Borrar", YLabel());
                 try
                 {
                     BitmapImage bi = new BitmapImage();
@@ -2488,6 +3321,8 @@ namespace ConsoleOverlay
 
         private void CloseViewer()
         {
+            CloseAchDetail();
+            CloseAchGuide();
             if (viewer == null)
             {
                 return;
@@ -2801,18 +3636,28 @@ namespace ConsoleOverlay
                 Loc.T("Conseguidos") + " " + got,
                 Loc.T("Pendientes") + " " + (achAll.Count - got)
             };
-            achTabs.Inlines.Clear();
+            achTabs.Children.Clear();
             for (int i = 0; i < names.Length; i++)
             {
-                if (i > 0)
-                {
-                    achTabs.Inlines.Add(new System.Windows.Documents.Run("      "));
-                }
                 bool on = i == achFilter;
-                achTabs.Inlines.Add(new System.Windows.Documents.Run(names[i])
+                // La pestaña activa, en pastilla clara (como la fila elegida); las demás, en cristal con el texto apagado.
+                achTabs.Children.Add(new Border
                 {
-                    Foreground = on ? Make("#7FB2FF") : MutedBrush,
-                    FontWeight = on ? FontWeights.SemiBold : FontWeights.Normal
+                    CornerRadius = new CornerRadius(22),
+                    Height = 44,
+                    Padding = new Thickness(22, 0, 22, 0),
+                    Margin = new Thickness(0, 0, 12, 0),
+                    Background = on ? SelBrush : RowBrush,
+                    BorderBrush = on ? null : GlassEdge,
+                    BorderThickness = new Thickness(on ? 0 : 1),
+                    Child = new TextBlock
+                    {
+                        Text = names[i],
+                        FontSize = 21,
+                        FontWeight = on ? FontWeights.SemiBold : FontWeights.Normal,
+                        Foreground = on ? SelTextBrush : MutedBrush,
+                        VerticalAlignment = VerticalAlignment.Center
+                    }
                 });
             }
         }
@@ -2903,15 +3748,15 @@ namespace ConsoleOverlay
             Border b = new Border
             {
                 CornerRadius = new CornerRadius(16),
-                Padding = gold ? new Thickness(12) : new Thickness(14),
+                Padding = gold ? new Thickness(10) : new Thickness(12),
                 BorderThickness = gold ? new Thickness(2) : new Thickness(0),
                 BorderBrush = gold ? GoldEdge : null,
                 Margin = new Thickness(0, 0, 0, 10),
                 Background = gold ? GoldRow : (sel ? SelBrush : RowBrush),
-                Height = 114
+                Height = 96
             };
             Grid g = new Grid();
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(100) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(80) });
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -2921,7 +3766,8 @@ namespace ConsoleOverlay
             UIElement iconEl;
             if (icon != null)
             {
-                Image im = new Image { Source = icon, Width = 86, Height = 86, Stretch = Stretch.Uniform, Opacity = a.Unlocked ? 1.0 : 0.38 };
+                // Pendiente: icono apagado; sobre la fila enfocada (clara) se apaga menos para que no desaparezca.
+                Image im = new Image { Source = icon, Width = 64, Height = 64, Stretch = Stretch.Uniform, Opacity = a.Unlocked ? 1.0 : (sel ? 0.75 : 0.38) };
                 if (!a.Unlocked)
                 {
                     // Los iconos de logros pendientes vienen en color: se pasan a gris de verdad.
@@ -2936,14 +3782,14 @@ namespace ConsoleOverlay
                 p.Stroke = gold ? Brushes.White : (sel ? SelTextBrush : MutedBrush);
                 iconEl = new Border
                 {
-                    Width = 86,
-                    Height = 86,
+                    Width = 64,
+                    Height = 64,
                     CornerRadius = new CornerRadius(14),
                     Background = gold ? GoldBadge : (sel ? BadgeSelBrush : BadgeBrush),
                     Child = new Viewbox
                     {
-                        Width = 40,
-                        Height = 40,
+                        Width = 30,
+                        Height = 30,
                         Child = new Canvas { Width = 24, Height = 24, Children = { p } }
                     }
                 };
@@ -2955,7 +3801,7 @@ namespace ConsoleOverlay
             text.Children.Add(new TextBlock
             {
                 Text = secret ? Loc.T("Logro secreto") : a.Name,
-                FontSize = 26,
+                FontSize = 23,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = main,
                 TextTrimming = TextTrimming.CharacterEllipsis
@@ -2966,10 +3812,10 @@ namespace ConsoleOverlay
                 text.Children.Add(new TextBlock
                 {
                     Text = desc,
-                    FontSize = 18,
+                    FontSize = 16,
                     Foreground = muted,
                     TextWrapping = TextWrapping.Wrap,
-                    MaxHeight = 50,
+                    MaxHeight = 42,
                     TextTrimming = TextTrimming.CharacterEllipsis,
                     Margin = new Thickness(0, 2, 0, 0)
                 });
@@ -3001,11 +3847,11 @@ namespace ConsoleOverlay
                 rarity.Children.Add(new TextBlock
                 {
                     Text = a.Percent.Value.ToString("0.#") + " %",
-                    FontSize = 26,
+                    FontSize = 22,
                     FontWeight = FontWeights.SemiBold,
                     // Mismo color que el trofeo del logro (bronce, plata, oro o platino).
-                    Foreground = Make(sel ? TierDark[TrophyTier(a)] : TierText[TrophyTier(a)]),
-                    Opacity = a.Unlocked ? 1.0 : 0.85,
+                    Foreground = Make(sel ? TierOnLight[TrophyTier(a)] : TierText[TrophyTier(a)]),
+                    Opacity = a.Unlocked || sel ? 1.0 : 0.85,
                     HorizontalAlignment = HorizontalAlignment.Right
                 });
                 rarity.Children.Add(new TextBlock
@@ -3022,7 +3868,7 @@ namespace ConsoleOverlay
             if (!secret && !a.Unlocked && a.ProgressDenom.HasValue && a.ProgressDenom.Value > 0)
             {
                 double frac = Math.Max(0, Math.Min(1, (double)(a.ProgressNum ?? 0) / a.ProgressDenom.Value));
-                StackPanel prog = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 18, 0), Width = 220 };
+                StackPanel prog = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 18, 0), Width = 170 };
                 Grid bar = new Grid { Height = 9 };
                 bar.Children.Add(new Border { Background = sel ? Make("#22000000") : Make("#33FFFFFF"), CornerRadius = new CornerRadius(4.5) });
                 if (frac > 0)
@@ -3031,7 +3877,7 @@ namespace ConsoleOverlay
                     {
                         Background = Make("#E6A82B"),
                         CornerRadius = new CornerRadius(4.5),
-                        Width = Math.Max(9, 220 * frac),
+                        Width = Math.Max(9, 170 * frac),
                         HorizontalAlignment = HorizontalAlignment.Left
                     });
                 }
@@ -3049,8 +3895,10 @@ namespace ConsoleOverlay
             }
 
             // Trofeo según lo raro que sea el logro: color si está conseguido, gris apagado si no.
-            UIElement trophy = TrophyIcon(TrophyTier(a), a.Unlocked && !secret, sel, 46);
-            trophy.Opacity = a.Unlocked || secret ? 1 : 0.4;
+            // Conseguido: copa de su color. Pendiente: también de su color (se ve qué grado falta), pero apagada.
+            // Secreto: copa gris, sin pistas.
+            UIElement trophy = TrophyIcon(TrophyTier(a), !secret, sel, 54);
+            trophy.Opacity = a.Unlocked ? 1 : (secret ? 0.85 : (sel ? 0.8 : 0.42));
             Grid.SetColumn(trophy, 4);
             g.Children.Add(trophy);
             b.Child = g;
@@ -3084,6 +3932,8 @@ namespace ConsoleOverlay
         private static readonly string[] TierLight = { "#E8A25F", "#D3DAE6", "#FFD95A", "#9ADCFF" };
         private static readonly string[] TierText = { "#F0A560", "#D3DAE6", "#FFD95A", "#7FD0FF" };
         private static readonly string[] TierDark = { "#B8651B", "#8A97A8", "#D9A000", "#3B9BD6" };
+        // Los mismos grados, oscuros, para leerse sobre la fila enfocada (blanca o crema).
+        private static readonly string[] TierOnLight = { "#8A4A14", "#4A5568", "#8A6400", "#1F6FA8" };
         private static readonly Brush[] TierFill = MakeTierFills();
 
         private static Brush[] MakeTierFills()
@@ -3096,36 +3946,98 @@ namespace ConsoleOverlay
             return r;
         }
 
+        // Copa de trofeo estilo consola: cáliz ancho con borde claro, asas curvas, pie y peana. Con color (bronce, plata, oro,
+        // platino) lleva degradado, brillo y una sombra suave del propio color; sin conseguir, queda en gris liso.
+        // Imágenes de los trofeos (carpeta «trophies» de la extensión): bronce, plata, oro, platino y pendiente. Se cargan una vez.
+        private static readonly string[] TrophyFiles = { "bronze.png", "silver.png", "gold.png", "platinum.png", "locked.png" };
+        private static ImageSource[] trophyImages;
+
+        private static ImageSource TrophyImage(int index)
+        {
+            if (trophyImages == null)
+            {
+                ImageSource[] imgs = new ImageSource[TrophyFiles.Length];
+                try
+                {
+                    string dir = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(typeof(MenuWindow).Assembly.Location) ?? "", "trophies");
+                    for (int i = 0; i < TrophyFiles.Length; i++)
+                    {
+                        string file = System.IO.Path.Combine(dir, TrophyFiles[i]);
+                        if (!System.IO.File.Exists(file))
+                        {
+                            continue;
+                        }
+                        BitmapImage bi = new BitmapImage();
+                        bi.BeginInit();
+                        bi.CacheOption = BitmapCacheOption.OnLoad;
+                        bi.UriSource = new Uri(file);
+                        bi.EndInit();
+                        bi.Freeze();
+                        imgs[i] = bi;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    logger.Info("Trofeos: no se pudieron cargar las imágenes (" + ex.Message + "); se usan los dibujados.");
+                }
+                trophyImages = imgs;
+            }
+            return index >= 0 && index < trophyImages.Length ? trophyImages[index] : null;
+        }
+
         private UIElement TrophyIcon(int tier, bool colored, bool sel, double size)
         {
+            // Trofeo metálico (imagen). Si falta el archivo, se dibuja la copa de siempre.
+            ImageSource pic = TrophyImage(colored ? Math.Max(0, Math.Min(3, tier)) : 4);
+            if (pic != null)
+            {
+                Image im = new Image { Source = pic, Width = size, Height = size, Stretch = Stretch.Uniform, VerticalAlignment = VerticalAlignment.Center };
+                RenderOptions.SetBitmapScalingMode(im, BitmapScalingMode.HighQuality);
+                return im;
+            }
             Brush fill = colored ? TierFill[tier] : (sel ? Make("#B3BAC8") : MutedBrush);
             Brush dark = colored ? Make(TierDark[tier]) : (sel ? Make("#8A93A6") : MutedBrush);
-            Shapes.Path body = new Shapes.Path { Fill = fill, Data = Geometry.Parse("M14 6H34V18A10 10 0 0 1 14 18Z") };
+            Brush light = colored ? Make(TierLight[tier]) : fill;
             Shapes.Path handles = new Shapes.Path
             {
                 Stroke = dark,
-                StrokeThickness = 3,
+                StrokeThickness = 3.2,
                 StrokeStartLineCap = PenLineCap.Round,
                 StrokeEndLineCap = PenLineCap.Round,
-                Data = Geometry.Parse("M14 9H8V12A7 7 0 0 0 15 19M34 9H40V12A7 7 0 0 1 33 19")
+                Data = Geometry.Parse("M 13 9 H 8.5 C 5.5 9 5 12 6 15 C 7.2 18.6 10.5 20.8 14.6 21.4 M 35 9 H 39.5 C 42.5 9 43 12 42 15 C 40.8 18.6 37.5 20.8 33.4 21.4")
             };
-            Shapes.Path stem = new Shapes.Path { Fill = dark, Data = Geometry.Parse("M21.5 27H26.5V35H21.5Z") };
-            Shapes.Path baseP = new Shapes.Path { Fill = fill, Data = Geometry.Parse("M17 35H31A2 2 0 0 1 33 37V39A2 2 0 0 1 31 41H17A2 2 0 0 1 15 39V37A2 2 0 0 1 17 35Z") };
+            Shapes.Path bowl = new Shapes.Path { Fill = fill, Data = Geometry.Parse("M 12 5 H 36 V 13 C 36 21.5 31 27.5 24 27.5 C 17 27.5 12 21.5 12 13 Z") };
+            Shapes.Path rim = new Shapes.Path { Fill = light, Data = Geometry.Parse("M 11 4 H 37 A 1.5 1.5 0 0 1 37 7 H 11 A 1.5 1.5 0 0 1 11 4 Z") };
+            Shapes.Path stem = new Shapes.Path { Fill = dark, Data = Geometry.Parse("M 21.5 27 H 26.5 L 27.5 34 H 20.5 Z") };
+            Shapes.Path foot = new Shapes.Path { Fill = fill, Data = Geometry.Parse("M 17 34 H 31 C 32.5 34 33.5 35 33.5 36.5 V 38 H 14.5 V 36.5 C 14.5 35 15.5 34 17 34 Z") };
+            Shapes.Path plinth = new Shapes.Path { Fill = dark, Data = Geometry.Parse("M 13 38 H 35 A 2 2 0 0 1 37 40 V 42 A 2 2 0 0 1 35 44 H 13 A 2 2 0 0 1 11 42 V 40 A 2 2 0 0 1 13 38 Z") };
             Shapes.Path shine = new Shapes.Path
             {
                 Stroke = Brushes.White,
-                Opacity = colored ? 0.55 : 0.3,
-                StrokeThickness = 2.5,
+                Opacity = colored ? 0.6 : 0.25,
+                StrokeThickness = 2.6,
                 StrokeStartLineCap = PenLineCap.Round,
                 StrokeEndLineCap = PenLineCap.Round,
-                Data = Geometry.Parse("M19 9V17")
+                Data = Geometry.Parse("M 17 10 V 14 C 17 17 18 19.5 19.8 21.5")
             };
+            Canvas art = new Canvas { Width = 48, Height = 48, Children = { handles, bowl, rim, stem, foot, plinth, shine } };
+            if (colored && size >= 36)
+            {
+                // Resplandor del color del trofeo (solo en tamaños grandes: en los pequeños emborrona).
+                art.Effect = new System.Windows.Media.Effects.DropShadowEffect
+                {
+                    Color = (Color)ColorConverter.ConvertFromString(TierColor[tier]),
+                    BlurRadius = 10,
+                    ShadowDepth = 0,
+                    Opacity = 0.45
+                };
+            }
             return new Viewbox
             {
                 Width = size,
                 Height = size,
                 VerticalAlignment = VerticalAlignment.Center,
-                Child = new Canvas { Width = 48, Height = 48, Children = { handles, body, stem, baseP, shine } }
+                Child = art
             };
         }
 
@@ -3194,6 +4106,21 @@ namespace ConsoleOverlay
         }
 
         // Color de cada tipo de acción (boceto A2).
+        // Color de una fila: el suyo propio o, si se eligió un único acento, ese (menos «Finalizar juego» y lo peligroso, siempre en rojo).
+        private static Brush RowColor(MenuEntry e)
+        {
+            Color? single = MenuLook.SingleAccent();
+            if (single == null || e == null || e.Glyph == null)
+            {
+                return ActionColor(e != null ? e.Glyph : null);
+            }
+            if (e.Glyph == "circle-x" || e.Glyph == "x" || e.Danger)
+            {
+                return Make("#EF4444");
+            }
+            return Frozen(single.Value);
+        }
+
         private static Brush ActionColor(string glyph)
         {
             switch (glyph)
@@ -3219,30 +4146,44 @@ namespace ConsoleOverlay
             }
         }
 
+        // Medidas de las filas según el tamaño de texto elegido (y las filas discretas, más pequeñas).
+        private static double BadgeSz(MenuEntry e)
+        {
+            return 56 * MenuLook.TextScale * (e != null && e.Compact ? 0.72 : 1.0);
+        }
+
+        private static double IconSz(MenuEntry e)
+        {
+            return 32 * MenuLook.TextScale * (e != null && e.Compact ? 0.72 : 1.0);
+        }
+
         private UIElement BuildRow(int index)
         {
             MenuEntry e = entries[index];
+            double ts = MenuLook.TextScale;
+            double cs = e.Compact ? 0.82 : 1.0;
+            double bsz = BadgeSz(e);
             Border b = new Border
             {
                 CornerRadius = new CornerRadius(20),
-                Padding = new Thickness(14, 8, 22, 8),
-                Margin = new Thickness(0, 0, 0, 12),
+                Padding = new Thickness(14, e.Compact ? 3 : 8, 22, e.Compact ? 3 : 8),
                 BorderThickness = new Thickness(1),
-                BorderBrush = GlassEdge,
+                BorderBrush = MenuLook.Minimal ? Brushes.Transparent : GlassEdge,
+                Background = MenuLook.Minimal ? Brushes.Transparent : null,
                 Cursor = Cursors.Hand,
-                Height = 84,
+                Width = listW,
                 RenderTransformOrigin = new Point(0, 0.5),
                 RenderTransform = new TransformGroup { Children = { new ScaleTransform(1, 1), new TranslateTransform(0, 0) } }
             };
-            Grid g = new Grid();
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(76) });
+            Grid g = new Grid { ClipToBounds = true };
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(bsz + 20 * ts) });
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
             Shapes.Path icon = MakeIcon(e.Glyph);
             Viewbox iconBox = new Viewbox
             {
-                Width = 32,
-                Height = 32,
+                Width = IconSz(e),
+                Height = IconSz(e),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
                 Child = new Canvas { Width = 24, Height = 24, Children = { icon } }
@@ -3263,41 +4204,43 @@ namespace ConsoleOverlay
                 {
                     e.PlateBrush = Brushes.Transparent;
                 }
-                Image appIcon = new Image { Source = e.Image, Width = 56, Height = 56, Stretch = Stretch.Uniform };
+                Image appIcon = new Image { Source = e.Image, Width = bsz, Height = bsz, Stretch = Stretch.Uniform };
                 RenderOptions.SetBitmapScalingMode(appIcon, BitmapScalingMode.HighQuality);
-                iconBox.Width = 56;
-                iconBox.Height = 56;
+                iconBox.Width = bsz;
+                iconBox.Height = bsz;
                 iconBox.Child = appIcon;
             }
             if (e.Platinum)
             {
-                iconBox.Width = 48;
-                iconBox.Height = 48;
-                iconBox.Child = TrophyIcon(3, true, false, 48);
+                iconBox.Width = 48 * ts;
+                iconBox.Height = 48 * ts;
+                iconBox.Child = TrophyIcon(3, true, false, 48 * ts);
             }
             Border badge = new Border
             {
-                Width = 56,
-                Height = 56,
-                CornerRadius = new CornerRadius(16),
+                Width = bsz,
+                Height = bsz,
+                CornerRadius = new CornerRadius(16 * bsz / 56),
                 HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center,
                 ClipToBounds = fullBleed,
                 Child = iconBox
             };
             if (fullBleed)
             {
-                badge.Clip = new RectangleGeometry(new Rect(0, 0, 56, 56), 16, 16);
+                badge.Clip = new RectangleGeometry(new Rect(0, 0, bsz, bsz), 16 * bsz / 56, 16 * bsz / 56);
             }
             TextBlock label = new TextBlock
             {
-                FontSize = 27,
-                VerticalAlignment = VerticalAlignment.Center
+                FontSize = 27 * ts * cs,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
             };
             label.Text = e.Text ?? "";
             TextBlock descBlock = new TextBlock
             {
                 Text = PadText(e.Desc ?? ""),
-                FontSize = e.MainMusic && !e.OpenOnly ? 16 : 19,
+                FontSize = (e.MainMusic && !e.OpenOnly ? 16 : 19) * ts,
                 Foreground = MutedBrush,
                 Visibility = Visibility.Collapsed,
                 TextTrimming = TextTrimming.CharacterEllipsis,
@@ -3309,7 +4252,7 @@ namespace ConsoleOverlay
             textPanel.Children.Add(descBlock);
             Grid.SetColumn(badge, 0);
             Grid.SetColumn(textPanel, 1);
-            Brush accent = ActionColor(e.Glyph);
+            Brush accent = RowColor(e);
             if (e.Platinum && !e.AccentColor.HasValue)
             {
                 e.AccentColor = (Color)ColorConverter.ConvertFromString("#5BB8EE");
@@ -3322,18 +4265,18 @@ namespace ConsoleOverlay
             }
             badge.Background = accent != null ? BadgeGradient(accent) : BadgeBrush;
             badge.Tag = accent;
-            // Franja de color en el borde izquierdo de la fila: sigue la curva de las esquinas (como en el boceto)
+            // Franja de color en el borde izquierdo de la fila (estilo «Tarjetas»): sigue la curva de las esquinas
             // y solo se ve en la opción activa. Cubre el relleno de la fila con márgenes negativos.
             Border bar = new Border
             {
                 CornerRadius = new CornerRadius(20),
                 BorderThickness = new Thickness(6, 0, 0, 0),
                 BorderBrush = accent != null ? BarWhite : SelTextBrush,
-                Margin = new Thickness(-15, -9, -23, -9),
+                Margin = new Thickness(-15, e.Compact ? -4 : -9, -23, e.Compact ? -4 : -9),
                 Opacity = 0,
                 IsHitTestVisible = false
             };
-            accents.Add(bar);
+            accents.Add(MenuLook.Minimal ? null : bar);
             g.Children.Add(badge);
             g.Children.Add(textPanel);
             if (!string.IsNullOrEmpty(e.Right))
@@ -3342,7 +4285,7 @@ namespace ConsoleOverlay
                 TextBlock right = new TextBlock
                 {
                     Text = e.Right,
-                    FontSize = 22,
+                    FontSize = 22 * ts * cs,
                     VerticalAlignment = VerticalAlignment.Center,
                     Margin = new Thickness(16, 0, 6, 0)
                 };
@@ -3354,22 +4297,24 @@ namespace ConsoleOverlay
             {
                 rights.Add(null);
             }
-            // Aro blanco alrededor de la fila (por fuera de la tarjeta); se enciende con un destello que le da la vuelta entera.
-            Border halo = new Border
-            {
-                CornerRadius = new CornerRadius(25),
-                BorderThickness = new Thickness(2),
-                BorderBrush = Brushes.Transparent,
-                Margin = new Thickness(-20, -16, -28, -16),
-                IsHitTestVisible = false,
-                Opacity = 0
-            };
-            Grid.SetColumnSpan(halo, 3);
-            g.Children.Add(halo);
-            g.Tag = halo;
             Grid wrap = new Grid();
             wrap.Children.Add(g);
-            wrap.Children.Add(bar);
+            if (!MenuLook.Minimal)
+            {
+                wrap.Children.Add(bar);
+            }
+            // Separador de grupo: una línea fina en el hueco que queda encima de la primera fila de cada grupo.
+            if (MenuLook.Separators && index > 0 && entries[index - 1].Group != e.Group)
+            {
+                wrap.Children.Add(new Border
+                {
+                    Height = 1,
+                    VerticalAlignment = VerticalAlignment.Top,
+                    Margin = new Thickness(-4, -(RowGapBase() + RowGapSep()) / 2 - 9, 6, 0),
+                    Background = new SolidColorBrush(Color.FromArgb(46, 255, 255, 255)),
+                    IsHitTestVisible = false
+                });
+            }
             b.Child = wrap;
 
             int captured = index;
@@ -3396,6 +4341,106 @@ namespace ConsoleOverlay
             labels.Add(label);
             badges.Add(badge);
             return b;
+        }
+
+        // ---------- Colocación de las filas (lienzo): alturas y huecos calculados, para animar la píldora y las filas a la vez ----------
+
+        private Canvas listHost;
+        private Border listPill;
+        private double listW = 540;
+
+        private static double RowGapBase() { return 10 * MenuLook.TextScale; }
+        private static double RowGapSep() { return MenuLook.Separators ? 20 * MenuLook.TextScale : 0; }
+
+        private double RowH(int i, bool isSel)
+        {
+            MenuEntry e = entries[i];
+            double hb = 76 * MenuLook.TextScale;
+            if (e.Compact)
+            {
+                return hb * 0.74;
+            }
+            if (isSel && MenuLook.ShowDesc && !string.IsNullOrEmpty(e.Desc))
+            {
+                return hb + 22 * MenuLook.TextScale;
+            }
+            return hb;
+        }
+
+        private double[] RowTops(int sel, out double total)
+        {
+            double[] t = new double[entries.Count];
+            double y = 0;
+            for (int i = 0; i < entries.Count; i++)
+            {
+                if (i > 0)
+                {
+                    y += RowGapBase();
+                    if (MenuLook.Separators && entries[i].Group != entries[i - 1].Group)
+                    {
+                        y += RowGapSep();
+                    }
+                }
+                t[i] = y;
+                y += RowH(i, i == sel);
+            }
+            total = y;
+            return t;
+        }
+
+        // Altura que ocupa la lista con la fila de mayor altura posible (así no se mueve al cambiar de fila).
+        private double ListMaxHeight()
+        {
+            double total;
+            RowTops(-1, out total);
+            if (MenuLook.ShowDesc && entries.Any(x => !x.Compact && !string.IsNullOrEmpty(x.Desc)))
+            {
+                total += 22 * MenuLook.TextScale;
+            }
+            return total;
+        }
+
+        private static void SetLen(DependencyObject o, DependencyProperty p, double v, bool anim, TimeSpan dur)
+        {
+            IAnimatable a = (IAnimatable)o;
+            if (anim)
+            {
+                // Lo que ya está en su sitio no se anima: menos relojes y menos recálculos de diseño por pulsación.
+                double cur = (double)o.GetValue(p);
+                if (!double.IsNaN(cur) && Math.Abs(cur - v) < 0.01)
+                {
+                    return;
+                }
+                a.BeginAnimation(p, new DoubleAnimation(v, dur) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
+            }
+            else
+            {
+                a.BeginAnimation(p, null);
+                o.SetValue(p, v);
+            }
+        }
+
+        // Coloca las filas y la píldora de la selección. Con animación, todo se desliza a la vez con la misma curva.
+        private void LayoutRows(bool animate)
+        {
+            if (listHost == null || entries == null || rows.Count != entries.Count || rows.Count == 0)
+            {
+                return;
+            }
+            double total;
+            double[] tops = RowTops(selected, out total);
+            bool anim = animate && UiFeedback.Animations;
+            TimeSpan dur = TimeSpan.FromMilliseconds(MenuLook.Reduced ? 90 : 160);
+            for (int i = 0; i < rows.Count; i++)
+            {
+                SetLen(rows[i], Canvas.TopProperty, tops[i], anim, dur);
+                SetLen(rows[i], FrameworkElement.HeightProperty, RowH(i, i == selected), anim, dur);
+            }
+            if (listPill != null && selected >= 0 && selected < rows.Count)
+            {
+                SetLen(listPill, Canvas.TopProperty, tops[selected], anim, dur);
+                SetLen(listPill, FrameworkElement.HeightProperty, RowH(selected, true), anim, dur);
+            }
         }
 
         private static Shapes.Path MakeIcon(string key)
@@ -3491,25 +4536,16 @@ namespace ConsoleOverlay
                         BlurRadius = 34,
                         ShadowDepth = 12,
                         Direction = 270,
-                        Opacity = 0,
+                        Opacity = 0.55,
                         RenderingBias = System.Windows.Media.Effects.RenderingBias.Performance
                     };
                     row.Effect = fx;
                 }
-                fx.BeginAnimation(System.Windows.Media.Effects.DropShadowEffect.OpacityProperty,
-                    new DoubleAnimation(0.55, TimeSpan.FromMilliseconds(220)) { EasingFunction = ease });
             }
             else if (fx != null)
             {
-                DoubleAnimation off = new DoubleAnimation(0, TimeSpan.FromMilliseconds(160)) { EasingFunction = ease };
-                off.Completed += (s2, e2) =>
-                {
-                    if (!(row.Tag is bool && (bool)row.Tag))
-                    {
-                        row.Effect = null;
-                    }
-                };
-                fx.BeginAnimation(System.Windows.Media.Effects.DropShadowEffect.OpacityProperty, off);
+                // Sin animación: la sombra se quita al instante (animarla obligaba a redibujarla en cada cambio de fila).
+                row.Effect = null;
             }
 
             // Aro blanco: al ganar el foco un destello le da la vuelta entera y se queda un aro fino; al perderlo se apaga.
@@ -3534,7 +4570,7 @@ namespace ConsoleOverlay
                     sweep.GradientStops.Add(new GradientStop(faint, 1.0));
                     halo.BorderBrush = sweep;
                     halo.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(1, TimeSpan.FromMilliseconds(120)));
-                    DoubleAnimation turn = new DoubleAnimation(0, 180, TimeSpan.FromMilliseconds(1000))
+                    DoubleAnimation turn = new DoubleAnimation(0, 180, TimeSpan.FromMilliseconds(650))
                     {
                         EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut }
                     };
@@ -3563,8 +4599,8 @@ namespace ConsoleOverlay
         }
 
         // Foco de luz suave detrás de la lista que sigue a la selección.
-        private Border spot;
-        private RadialGradientBrush spotBrush;
+        private Border spot = null;
+        private RadialGradientBrush spotBrush = null;
         private bool spotInit;
 
         private void MoveSpot(bool animate)
@@ -3576,11 +4612,13 @@ namespace ConsoleOverlay
                     return;
                 }
                 Border r = rows[selected];
-                if (r.ActualHeight <= 0 || !r.IsLoaded)
+                if (listHost == null || !listHost.IsLoaded || !r.IsLoaded)
                 {
                     return;
                 }
-                Point c = r.TransformToVisual(root).Transform(new Point(r.ActualWidth / 2, r.ActualHeight / 2));
+                double tot;
+                double[] tp = RowTops(selected, out tot);
+                Point c = listHost.TransformToVisual(root).Transform(new Point(listHost.Width / 2, tp[selected] + RowH(selected, true) / 2));
                 Point target = new Point(0.52, Math.Max(0.05, Math.Min(0.95, c.Y / 1080.0)));
                 if (!animate)
                 {
@@ -3604,7 +4642,8 @@ namespace ConsoleOverlay
             }
         }
 
-        // Entrada escalonada de las filas al abrir el menú o cambiar de pantalla: aparecen y se deslizan una tras otra.
+        // Entrada escalonada de las filas al abrir el menú o cambiar de pantalla: aparecen y se deslizan una tras otra
+        // (24 ms de diferencia entre filas y 18 px de recorrido). Con «movimiento reducido» solo hay un fundido.
         private void AnimateRowsIn()
         {
             CubicEase ease = new CubicEase { EasingMode = EasingMode.EaseOut };
@@ -3614,22 +4653,60 @@ namespace ConsoleOverlay
                 {
                     r.Opacity = 1;
                 }
+                if (listPill != null)
+                {
+                    listPill.Opacity = 1;
+                }
                 return;
             }
+            bool reduced = MenuLook.Reduced;
             for (int i = 0; i < rows.Count; i++)
             {
                 Border row = rows[i];
                 TransformGroup tg = row.RenderTransform as TransformGroup;
                 TranslateTransform tt = tg != null ? tg.Children[1] as TranslateTransform : null;
-                TimeSpan delay = TimeSpan.FromMilliseconds(30 + 45 * i);
+                TimeSpan delay = reduced ? TimeSpan.Zero : TimeSpan.FromMilliseconds(24 * i);
                 row.Opacity = 0;
                 row.BeginAnimation(UIElement.OpacityProperty,
-                    new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(280)) { BeginTime = delay, EasingFunction = ease });
-                if (tt != null)
+                    new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(reduced ? 160 : 260)) { BeginTime = delay, EasingFunction = ease });
+                if (tt != null && !reduced)
                 {
                     tt.BeginAnimation(TranslateTransform.XProperty,
-                        new DoubleAnimation(-36, 0, TimeSpan.FromMilliseconds(340)) { BeginTime = delay, EasingFunction = ease });
+                        new DoubleAnimation(-18, 0, TimeSpan.FromMilliseconds(320)) { BeginTime = delay, EasingFunction = ease });
                 }
+            }
+            if (listPill != null)
+            {
+                listPill.Opacity = 0;
+                listPill.BeginAnimation(UIElement.OpacityProperty,
+                    new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(reduced ? 160 : 260)) { EasingFunction = ease });
+            }
+        }
+
+        private bool pageSlide;
+        private TranslateTransform coverShift;
+        private TranslateTransform backdropShift;
+
+        // Paralaje muy leve: al cambiar de fila el fondo (no la carátula) se desplaza unos píxeles.
+        private void ShiftParallax()
+        {
+            try
+            {
+                // Desactivado: mover un fondo con desenfoque (efecto por software) en cada pulsación lo repinta entero y da sensación de pesadez.
+                if (true || !UiFeedback.Animations || MenuLook.Reduced || entries == null || entries.Count < 2)
+                {
+                    return;
+                }
+                double f = (double)selected / (entries.Count - 1) - 0.5;
+                TimeSpan t = TimeSpan.FromMilliseconds(300);
+                CubicEase ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+                if (backdropShift != null)
+                {
+                    backdropShift.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(-f * 22, t) { EasingFunction = ease });
+                }
+            }
+            catch
+            {
             }
         }
 
@@ -3675,8 +4752,225 @@ namespace ConsoleOverlay
             }
         }
 
+        // ---------------- Tarjeta de confirmación ----------------
+
+        private UIElement BuildConfirmCard(ImageSource cover)
+        {
+            ConfirmSpec c = ConfirmCard;
+            if (c.Cover != null)
+            {
+                cover = c.Cover;
+            }
+            Brush accent = ActionColor(c.Glyph ?? "power");
+            Grid layer = new Grid();
+            // Velo: el fondo se oscurece algo más que en el menú para que se lea como una pregunta, no como otra pantalla.
+            layer.Children.Add(new Border { Background = new SolidColorBrush(Color.FromArgb(70, 4, 6, 10)), IsHitTestVisible = false });
+
+            StackPanel col = new StackPanel { Width = 740 };
+            Border badge = new Border
+            {
+                Width = 120,
+                Height = 120,
+                CornerRadius = new CornerRadius(36),
+                Background = BadgeGradient(accent),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 0, 0, 30),
+                Child = new Viewbox { Width = 62, Height = 62, Child = new Canvas { Width = 24, Height = 24, Children = { StrokeIcon(c.Glyph ?? "power", Brushes.White) } } }
+            };
+            col.Children.Add(badge);
+            col.Children.Add(new TextBlock
+            {
+                Text = c.Title ?? "",
+                FontSize = 48,
+                FontWeight = FontWeights.Bold,
+                Foreground = Brushes.White,
+                TextAlignment = TextAlignment.Center,
+                TextWrapping = TextWrapping.Wrap
+            });
+            if (!string.IsNullOrEmpty(c.Sub))
+            {
+                col.Children.Add(new TextBlock
+                {
+                    Text = c.Sub,
+                    FontSize = 26,
+                    Foreground = new SolidColorBrush(Color.FromArgb(215, 255, 255, 255)),
+                    TextAlignment = TextAlignment.Center,
+                    TextWrapping = TextWrapping.Wrap,
+                    LineHeight = 36,
+                    Margin = new Thickness(0, 16, 0, 0)
+                });
+            }
+            if (!string.IsNullOrEmpty(c.GameName))
+            {
+                StackPanel chip = new StackPanel { Orientation = Orientation.Horizontal };
+                if (cover != null)
+                {
+                    chip.Children.Add(new Border
+                    {
+                        Width = 60,
+                        Height = 60,
+                        CornerRadius = new CornerRadius(14),
+                        Background = new ImageBrush(cover) { Stretch = Stretch.UniformToFill },
+                        Margin = new Thickness(0, 0, 16, 0)
+                    });
+                }
+                chip.Children.Add(new TextBlock
+                {
+                    Text = c.GameName,
+                    FontSize = 24,
+                    Foreground = TextBrush,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    MaxWidth = 560,
+                    TextTrimming = TextTrimming.CharacterEllipsis
+                });
+                col.Children.Add(new Border
+                {
+                    Background = new SolidColorBrush(Color.FromArgb(72, 0, 0, 0)),
+                    CornerRadius = new CornerRadius(22),
+                    Padding = cover != null ? new Thickness(12, 12, 26, 12) : new Thickness(26, 16, 26, 16),
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    Margin = new Thickness(0, 30, 0, 0),
+                    Child = chip
+                });
+            }
+
+            Grid buttons = new Grid { Margin = new Thickness(0, 40, 0, 0) };
+            buttons.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            buttons.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(22) });
+            buttons.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            cfNo = ConfirmButton("x", c.NoText ?? Loc.T("Cancelar"), out cfNoText, out cfNoIcon);
+            cfYes = ConfirmButton(c.Glyph ?? "check", c.YesText ?? Loc.T("Sí"), out cfYesText, out cfYesIcon);
+            cfNo.MouseLeftButtonUp += (s, e) => { selected = 1; PaintConfirm(); Act("ratón", "accept"); };
+            cfYes.MouseLeftButtonUp += (s, e) => { selected = 0; PaintConfirm(); Act("ratón", "accept"); };
+            Grid.SetColumn(cfNo, 0);
+            Grid.SetColumn(cfYes, 2);
+            buttons.Children.Add(cfNo);
+            buttons.Children.Add(cfYes);
+            col.Children.Add(buttons);
+
+            LinearGradientBrush glass = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(0, 1) };
+            glass.GradientStops.Add(new GradientStop(Color.FromArgb(250, 38, 42, 55), 0));
+            glass.GradientStops.Add(new GradientStop(Color.FromArgb(250, 20, 23, 32), 1));
+            glass.Freeze();
+            Border panel = new Border
+            {
+                Background = glass,
+                BorderBrush = GlassEdge,
+                BorderThickness = new Thickness(1.5),
+                CornerRadius = new CornerRadius(44),
+                Padding = new Thickness(60, 54, 60, 50),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = col,
+                RenderTransformOrigin = new Point(0.5, 0.5)
+            };
+            if (UiFeedback.Animations)
+            {
+                // Entra creciendo un poco, con fundido.
+                ScaleTransform st = new ScaleTransform(MenuLook.Reduced ? 1 : 0.96, MenuLook.Reduced ? 1 : 0.96);
+                panel.RenderTransform = st;
+                CubicEase ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+                if (!MenuLook.Reduced)
+                {
+                    st.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(0.96, 1, TimeSpan.FromMilliseconds(200)) { EasingFunction = ease });
+                    st.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.96, 1, TimeSpan.FromMilliseconds(200)) { EasingFunction = ease });
+                }
+                panel.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(180)) { EasingFunction = ease });
+            }
+            layer.Children.Add(panel);
+            return layer;
+        }
+
+        private Shapes.Path StrokeIcon(string key, Brush stroke)
+        {
+            Shapes.Path p = MakeIcon(key);
+            p.Stroke = stroke;
+            return p;
+        }
+
+        private Border ConfirmButton(string glyph, string text, out TextBlock label, out Shapes.Path icon)
+        {
+            icon = StrokeIcon(glyph, Brushes.White);
+            label = new TextBlock
+            {
+                Text = text,
+                FontSize = 29,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(14, 0, 0, 0),
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            StackPanel sp = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            sp.Children.Add(new Viewbox { Width = 30, Height = 30, VerticalAlignment = VerticalAlignment.Center, Child = new Canvas { Width = 24, Height = 24, Children = { icon } } });
+            sp.Children.Add(label);
+            return new Border
+            {
+                Height = 92,
+                CornerRadius = new CornerRadius(28),
+                BorderThickness = new Thickness(1.5),
+                Child = sp,
+                Cursor = Cursors.Hand,
+                RenderTransformOrigin = new Point(0.5, 0.5),
+                RenderTransform = new ScaleTransform(1, 1)
+            };
+        }
+
+        // Botón enfocado: «Cancelar» en azul, la acción en rojo. El otro queda de cristal (la acción, con el texto en rojo claro).
+        private void PaintConfirm()
+        {
+            if (!cfMode || cfYes == null || cfNo == null)
+            {
+                return;
+            }
+            bool yes = selected == 0;
+            Brush idle = new SolidColorBrush(Color.FromArgb(40, 255, 255, 255));
+            Brush idleEdge = new SolidColorBrush(Color.FromArgb(105, 255, 255, 255));
+            Brush focusEdge = new SolidColorBrush(Color.FromArgb(140, 255, 255, 255));
+            Brush soft = Make("#FF8F8F");
+            cfNo.Background = yes ? idle : SelGradient(Make("#4C7DFF"));
+            cfNo.BorderBrush = yes ? idleEdge : focusEdge;
+            cfNoText.Foreground = Brushes.White;
+            cfNoIcon.Stroke = Brushes.White;
+            cfYes.Background = yes ? SelGradient(Make("#E5484D")) : idle;
+            cfYes.BorderBrush = yes ? focusEdge : idleEdge;
+            cfYesText.Foreground = yes ? Brushes.White : soft;
+            cfYesIcon.Stroke = yes ? Brushes.White : soft;
+            bool anim = UiFeedback.Animations && !MenuLook.Reduced;
+            ScaleConfirm(cfNo, yes ? 1.0 : 1.03, anim);
+            ScaleConfirm(cfYes, yes ? 1.03 : 1.0, anim);
+        }
+
+        private static void ScaleConfirm(Border b, double to, bool anim)
+        {
+            ScaleTransform st = b.RenderTransform as ScaleTransform;
+            if (st == null)
+            {
+                return;
+            }
+            if (!anim)
+            {
+                st.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                st.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                st.ScaleX = to;
+                st.ScaleY = to;
+                return;
+            }
+            CubicEase ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+            st.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(to, TimeSpan.FromMilliseconds(140)) { EasingFunction = ease });
+            st.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(to, TimeSpan.FromMilliseconds(140)) { EasingFunction = ease });
+        }
+
         private void UpdateSelection()
         {
+            if (cfMode && !achMode && !galMode)
+            {
+                if (spot != null)
+                {
+                    spot.Opacity = 0;
+                }
+                PaintConfirm();
+                return;
+            }
             if (achMode)
             {
                 if (spot != null)
@@ -3700,20 +4994,30 @@ namespace ConsoleOverlay
                 spot.Opacity = 1;
                 Dispatcher.BeginInvoke(new Action(() => MoveSpot(spotInit)), DispatcherPriority.Loaded);
             }
+            bool mini = MenuLook.Minimal;
+            bool zoom = UiFeedback.Animations && !MenuLook.Reduced;
             for (int i = 0; i < rows.Count; i++)
             {
                 bool sel = i == selected;
                 Brush tag = badges[i].Tag as Brush;
                 bool colored = tag != null;
                 // Con color: fila de cristal teñida del color de la acción y texto blanco. Sin color: tarjeta clara de siempre.
-                rows[i].Background = sel ? (colored ? SelGradient(tag) : SelBrush) : RowBrush;
-                badges[i].Background = entries[i].Image != null ? (entries[i].PlateBrush ?? AppBadgeBrush) : (colored ? BadgeGradient(tag) : (sel ? BadgeSelBrush : BadgeBrush));
+                // En estilo minimalista las filas no llevan fondo: lo pone la píldora deslizante de la fila enfocada.
+                // «Blanco (clásico)»: la fila enfocada es blanca con texto oscuro aunque el icono lleve color.
+                bool tint = colored && !MenuLook.WhiteSelect;
+                Brush selBg = tint ? SelGradient(tag) : SelBrush;
+                rows[i].Background = mini ? Brushes.Transparent : (sel ? selBg : RowBrush);
+                if (mini && sel && listPill != null)
+                {
+                    listPill.Background = selBg;
+                }
+                badges[i].Background = entries[i].Image != null ? (entries[i].PlateBrush ?? AppBadgeBrush) : (colored ? BadgeGradient(tag) : (sel && !mini ? BadgeSelBrush : BadgeBrush));
                 icons[i].Stroke = colored ? Brushes.White : (sel ? SelTextBrush : (entries[i].Danger ? DangerBrush : TextBrush));
-                labels[i].Foreground = sel ? (colored ? Brushes.White : SelTextBrush) : TextBrush;
+                labels[i].Foreground = sel ? (tint ? Brushes.White : SelTextBrush) : TextBrush;
                 if (i < descs.Count && descs[i] != null)
                 {
-                    descs[i].Visibility = sel ? Visibility.Visible : Visibility.Collapsed;
-                    descs[i].Foreground = colored ? SelDescBrush : MutedBrush;
+                    descs[i].Visibility = sel && MenuLook.ShowDesc ? Visibility.Visible : Visibility.Collapsed;
+                    descs[i].Foreground = tint ? SelDescBrush : (MenuLook.WhiteSelect ? ClassicDescBrush : MutedBrush);
                 }
                 if (i < accents.Count && accents[i] != null)
                 {
@@ -3721,9 +5025,45 @@ namespace ConsoleOverlay
                 }
                 if (rights[i] != null)
                 {
-                    rights[i].Foreground = sel ? (colored ? Brushes.White : SelTextBrush) : MutedBrush;
+                    rights[i].Foreground = sel ? (tint ? Brushes.White : SelTextBrush) : MutedBrush;
+                }
+                if (rows[i].Child != null)
+                {
+                    rows[i].Child.Opacity = entries[i].Compact && !sel ? 0.55 : 1.0;
+                }
+                // La fila enfocada crece un 3 % (desde el borde izquierdo); la píldora lo hace igual para que coincidan.
+                TransformGroup tg = rows[i].RenderTransform as TransformGroup;
+                ScaleTransform st = tg != null ? tg.Children[0] as ScaleTransform : null;
+                if (st != null)
+                {
+                    double to = sel && zoom ? 1.03 : 1.0;
+                    if (zoom)
+                    {
+                        DoubleAnimation za = new DoubleAnimation(to, TimeSpan.FromMilliseconds(150)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
+                        st.BeginAnimation(ScaleTransform.ScaleXProperty, za);
+                        st.BeginAnimation(ScaleTransform.ScaleYProperty, za);
+                    }
+                    else
+                    {
+                        st.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                        st.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                        st.ScaleX = 1;
+                        st.ScaleY = 1;
+                    }
                 }
             }
+            if (listPill != null)
+            {
+                ScaleTransform ps = listPill.RenderTransform as ScaleTransform;
+                if (ps != null)
+                {
+                    double pto = zoom ? 1.03 : 1.0;
+                    ps.ScaleX = pto;
+                    ps.ScaleY = pto;
+                }
+            }
+            LayoutRows(true);
+            ShiftParallax();
             if (musicCard != null)
             {
                 musicCard.BorderBrush = IsMusicRow() ? MusicAccentBrush() : GlassEdge;
@@ -3813,6 +5153,9 @@ namespace ConsoleOverlay
                 case "Y":
                     Act("mando", "shuffle");
                     break;
+                case "StartTap":
+                    Act("mando", "downloads");
+                    break;
                 case "RightStick":
                     Act("mando", "repeat");
                     break;
@@ -3844,7 +5187,7 @@ namespace ConsoleOverlay
             }
             DateTime now = DateTime.UtcNow;
             if ((now - shownAt).TotalMilliseconds < 350 ||
-                (action == lastAction && (now - lastAt).TotalMilliseconds < 150))
+                (action == lastAction && (now - lastAt).TotalMilliseconds < ((action == "up" || action == "down") ? 60 : 150)))
             {
                 logger.Info("Menú: " + action + " (" + source + ") ignorado");
                 return;
@@ -3852,24 +5195,67 @@ namespace ConsoleOverlay
             lastAction = action;
             lastAt = now;
             logger.Info("Menú: " + action + " (" + source + ")");
+            if (delConfirm)
+            {
+                HandleDeleteDialog(action);
+                return;
+            }
+            if (gvOpen)
+            {
+                HandleGuideVideo(action);
+                return;
+            }
+            if (achGuideOpen)
+            {
+                HandleAchGuide(action);
+                return;
+            }
+            if (achDetailOpen)
+            {
+                HandleAchDetail(action);
+                return;
+            }
+            if (cfMode && !achMode && !galMode && (action == "left" || action == "right" || action == "up" || action == "down"))
+            {
+                // Tarjeta de confirmación: «Cancelar» a la izquierda (fila 1), la acción a la derecha (fila 0).
+                int ns = action == "left" ? 1 : (action == "right" ? 0 : 1 - selected);
+                if (ns != selected)
+                {
+                    selected = ns;
+                    UiFeedback.Play(UiFeedback.Kind.Move);
+                    PaintConfirm();
+                }
+                return;
+            }
             switch (action)
             {
-                case "up":
-                case "down":
-                case "left":
-                case "right":
-                    UiFeedback.Play(UiFeedback.Kind.Move);
-                    break;
                 case "accept":
-                    if (!achMode)
+                    if (achMode)
                     {
-                        UiFeedback.Play(UiFeedback.Kind.Accept); // en logros aceptar no hace nada: sin sonido
+                        // Conseguido: detalle con captura (solo si la hay). Pendiente: panel de ayuda (guía en vídeo / web / IA).
+                        if (selected >= 0 && ach != null && selected < ach.Count && !ach[selected].Unlocked)
+                        {
+                            OpenAchGuide();
+                        }
+                        else
+                        {
+                            OpenAchDetail();
+                        }
+                    }
+                    else
+                    {
+                        UiFeedback.Play(UiFeedback.Kind.Accept);
                     }
                     break;
                 case "cancel":
                     UiFeedback.Play(UiFeedback.Kind.Back);
                     break;
             }
+            // El sonido de movimiento solo suena si algo cambió de verdad (en los extremos de una lista o una cuadrícula no hay acción, no hay sonido).
+            bool isMove = action == "up" || action == "down" || action == "left" || action == "right";
+            int selBefore = selected, recBefore = recFocus, filterBefore = achFilter;
+            long posBefore = isMove ? ViewPosTicks() : 0;
+            musicSeeked = false;
             switch (action)
             {
                 case "up":
@@ -3881,19 +5267,25 @@ namespace ConsoleOverlay
                 case "left":
                     if (galMode) { if (viewing) ViewSeek(-1); else MoveGrid(-1); }
                     else if (achMode) { CycleAchFilter(-1); }
-                    else if (recFocus >= 0) { recFocus = recFocus == 0 ? -1 : recFocus - 1; UpdateRecents(); }
-                    else if (IsMusicRow()) { MusicWatcher.Instance.Seek(-10); }
+                    else if (recPanel != null && (recFocus >= 0 || IsEndRow()))
+                    {
+                        // El panel está a la izquierda de la lista: «Finalizar juego» + izquierda entra en el primero (el último jugado);
+                        // dentro, izquierda va hacia la izquierda.
+                        recFocus = recFocus < 0 ? 0 : Math.Max(0, recFocus - 1);
+                        UpdateRecents();
+                    }
+                    else if (IsMusicRow()) { MusicWatcher.Instance.Seek(-10); musicSeeked = true; }
                     break;
                 case "right":
                     if (galMode) { if (viewing) ViewSeek(1); else MoveGrid(1); }
                     else if (achMode) { CycleAchFilter(1); }
-                    else if (recPanel != null && (recFocus >= 0 || IsEndRow()))
+                    else if (recFocus >= 0)
                     {
-                        // «Finalizar juego» + derecha entra en el panel; dentro, derecha avanza entre los pósters.
-                        recFocus = recFocus < 0 ? 0 : Math.Min(Recents.Count - 1, recFocus + 1);
+                        // Derecha avanza hacia la lista; desde el último póster sale del panel.
+                        recFocus = recFocus >= Recents.Count - 1 ? -1 : recFocus + 1;
                         UpdateRecents();
                     }
-                    else if (IsMusicRow()) { MusicWatcher.Instance.Seek(10); }
+                    else if (IsMusicRow()) { MusicWatcher.Instance.Seek(10); musicSeeked = true; }
                     break;
                 case "accept":
                     if (galMode)
@@ -3927,11 +5319,34 @@ namespace ConsoleOverlay
                         if (action == "skipnext") MusicWatcher.Instance.Next(); else MusicWatcher.Instance.Previous();
                     }
                     break;
+                case "delete":
+                    if (galMode)
+                    {
+                        AskDelete();
+                    }
+                    break;
                 case "shuffle":
                 case "repeat":
+                    if (galMode)
+                    {
+                        // En la galería, Y (el mando) borra la captura o el clip; el teclado usa Supr.
+                        if (action == "shuffle" && source == "mando")
+                        {
+                            AskDelete();
+                        }
+                        break;
+                    }
                     if (!galMode && !achMode && MusicRowLive() && MusicWatcher.Instance.Current.HasSession)
                     {
                         if (action == "shuffle") MusicWatcher.Instance.ToggleShuffle(); else MusicWatcher.Instance.CycleRepeat();
+                    }
+                    break;
+                case "downloads":
+                    if (DownloadsKey && !galMode && !achMode)
+                    {
+                        UiFeedback.Play(UiFeedback.Kind.Accept);
+                        recFocus = -1;
+                        Choose(DownloadsChoice);
                     }
                     break;
                 case "close":
@@ -3952,6 +5367,28 @@ namespace ConsoleOverlay
                     }
                     break;
             }
+            if (isMove && !done && (selected != selBefore || recFocus != recBefore || achFilter != filterBefore || musicSeeked || ViewPosTicks() != posBefore))
+            {
+                UiFeedback.Play(UiFeedback.Kind.Move);
+            }
+        }
+
+        private bool musicSeeked;
+
+        // Posición del clip en el visor (para saber si saltar 10 s cambió algo).
+        private long ViewPosTicks()
+        {
+            try
+            {
+                if (viewing && viewMedia != null && gal != null && selected >= 0 && selected < gal.Count && gal[selected].IsVideo && !mediaFailed)
+                {
+                    return viewMedia.Position.Ticks;
+                }
+            }
+            catch
+            {
+            }
+            return 0;
         }
 
         private void Move(int delta)
@@ -4065,6 +5502,10 @@ namespace ConsoleOverlay
                     Act("teclado", "repeat");
                     e.Handled = true;
                     break;
+                case Key.Delete:
+                    Act("teclado", "delete");
+                    e.Handled = true;
+                    break;
                 case Key.Escape:
                 case Key.Back:
                     Act("teclado", "cancel");
@@ -4083,16 +5524,100 @@ namespace ConsoleOverlay
         public Action UserBack;   // el menú vuelve a estar activo: el plugin sube el telón de nuevo
         public int ClosedOnIndex = -1;          // fila de la pantalla principal en la que estaba el cursor al cerrarse el menú
         public Func<string, bool> OpenExternalVideo; // abre un clip en el reproductor del sistema (el plugin oculta el menú mientras tanto)
-        public void HideForExternal() { Visibility = Visibility.Hidden; }
+        // Con una ventana externa (navegador, reproductor) delante, el menú se queda justo detrás de ella, sin «siempre encima»:
+        // lo que hay debajo del navegador es el propio menú, así que al abrirlo o cerrarlo nunca se ve el juego ni Playnite.
+        public bool ExternalOpen;
+
+        public void LowerForExternal()
+        {
+            ExternalOpen = true;
+            Topmost = false;
+        }
+
+        public void PlaceBehindExternal(IntPtr external)
+        {
+            IntPtr h = new WindowInteropHelper(this).Handle;
+            NativeMethods.PlaceBehind(h, external);
+        }
+
+        public IntPtr Hwnd
+        {
+            get { return new WindowInteropHelper(this).Handle; }
+        }
+
+        // Hueco de la miniatura del juego en pantalla (píxeles), si ahora se ve en directo. La imagen fija no la recoge.
+        public bool PipScreenRect(out int x, out int y, out int w, out int h)
+        {
+            x = pipRectX;
+            y = pipRectY;
+            w = pipRectW;
+            h = pipRectH;
+            return pipThumb != IntPtr.Zero && !pipUsingFallback && w > 0 && h > 0;
+        }
+
+        // Imagen fija del menú tal como se ve ahora (a resolución de pantalla). La usa el telón para que, al pasar del menú a
+        // otra pantalla de Playnite (Descargas) y al volver, lo que se ve en medio sea el propio menú y no el juego.
+        public ImageSource Snapshot()
+        {
+            try
+            {
+                FrameworkElement root = Content as FrameworkElement;
+                if (root == null || root.ActualWidth < 1 || root.ActualHeight < 1)
+                {
+                    return null;
+                }
+                double sx = 1, sy = 1;
+                PresentationSource ps = PresentationSource.FromVisual(this);
+                if (ps != null && ps.CompositionTarget != null)
+                {
+                    sx = ps.CompositionTarget.TransformToDevice.M11;
+                    sy = ps.CompositionTarget.TransformToDevice.M22;
+                }
+                int pw = (int)Math.Round(root.ActualWidth * sx), ph = (int)Math.Round(root.ActualHeight * sy);
+                RenderTargetBitmap bmp = new RenderTargetBitmap(pw, ph, 96 * sx, 96 * sy, PixelFormats.Pbgra32);
+                bmp.Render(root);
+                bmp.Freeze();
+                return bmp;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        // (Ya no se usa para el navegador.) El menú se aparta fuera de la pantalla en vez de ocultarse: así Windows conserva su imagen y, al volver, aparece al
+        // instante (ocultándolo, al volver se veía un momento una ventana en blanco con un icono).
+        private bool parkedOut;
+        public void HideForExternal()
+        {
+            if (parkedOut)
+            {
+                return;
+            }
+            parkedOut = true;
+            Left = -20000;
+        }
+
         public void ShowAfterExternal()
         {
-            Visibility = Visibility.Visible;
+            ExternalOpen = false;
+            if (Visibility != Visibility.Visible)
+            {
+                Visibility = Visibility.Visible;
+            }
+            if (parkedOut)
+            {
+                parkedOut = false;
+                Left = 0;
+                Top = 0;
+            }
             Topmost = false;
             Topmost = true;
             Activate();
         }
         public Func<int, bool> IsGameProcess; // true si el PID es del juego pausado
         public Action LeftToGame;             // el usuario pasó a la ventana del propio juego: se reanuda y se cierra el menú
+        public Action SwitcherShown;          // se abrió el conmutador de tareas (Alt+Tab) con el juego pausado
 
         private void OnMenuActivated(object sender, EventArgs e)
         {
@@ -4119,9 +5644,9 @@ namespace ConsoleOverlay
         {
             try
             {
-                if (NoFocus || !IsLoaded)
+                if (NoFocus || !IsLoaded || ExternalOpen)
                 {
-                    return;
+                    return; // con el navegador o el reproductor delante, perder el foco es lo esperado
                 }
                 DispatcherTimer t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
                 t.Tick += (s2, e2) =>
@@ -4129,7 +5654,7 @@ namespace ConsoleOverlay
                     t.Stop();
                     try
                     {
-                        if (IsActive || !IsVisible)
+                        if (IsActive || !IsVisible || ExternalOpen)
                         {
                             return;
                         }
@@ -4146,6 +5671,16 @@ namespace ConsoleOverlay
                             // ventana, se entiende como «volver al juego».
                             toGame();
                             return;
+                        }
+                        if (NativeMethods.IsTaskSwitcher(NativeMethods.GetForegroundWindow()))
+                        {
+                            // Con el juego suspendido, la X del conmutador no puede cerrarlo: el plugin lo reanuda mientras
+                            // el conmutador está delante y lo vuelve a pausar si el usuario regresa al menú.
+                            Action sw = SwitcherShown;
+                            if (sw != null)
+                            {
+                                sw();
+                            }
                         }
                         if (Topmost)
                         {
@@ -4174,7 +5709,7 @@ namespace ConsoleOverlay
             try
             {
                 IntPtr h = new WindowInteropHelper(this).Handle;
-                if (h == IntPtr.Zero)
+                if (h == IntPtr.Zero || ExternalOpen)
                 {
                     return;
                 }

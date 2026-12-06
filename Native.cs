@@ -230,6 +230,19 @@ namespace ConsoleOverlay
             return w * ht;
         }
 
+        // Conmutador de tareas de Windows (Alt+Tab / Win+Tab): en Windows 11 es XamlExplorerHostIslandWindow; en Windows 10, MultitaskingViewFrame.
+        public static bool IsTaskSwitcher(IntPtr h)
+        {
+            if (h == IntPtr.Zero)
+            {
+                return false;
+            }
+            StringBuilder cls = new StringBuilder(256);
+            GetClassName(h, cls, cls.Capacity);
+            string c = cls.ToString();
+            return c == "XamlExplorerHostIslandWindow" || c == "MultitaskingViewFrame" || c == "TaskSwitcherWnd";
+        }
+
         public static string Describe(IntPtr h)
         {
             if (h == IntPtr.Zero)
@@ -358,6 +371,76 @@ namespace ConsoleOverlay
             SetWindowLong32(hwnd, -20, ex | 0x20 | 0x08000000 | 0x80);
         }
 
+        // Quita la ventana del plano "siempre encima" sin moverla ni darle el foco: sigue tapando lo que tiene detrás,
+        // pero una ventana normal que se abra después queda por delante.
+        public static void DropTopmostNoActivate(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero || !IsWindow(hwnd))
+            {
+                return;
+            }
+            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+
+        [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
+
+        [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr hWnd);
+        [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+        [DllImport("gdi32.dll")] public static extern int SetStretchBltMode(IntPtr hdc, int mode);
+        [DllImport("gdi32.dll")] public static extern bool StretchBlt(IntPtr hdcDest, int xDest, int yDest, int wDest, int hDest,
+                                                                      IntPtr hdcSrc, int xSrc, int ySrc, int wSrc, int hSrc, uint rop);
+
+        public static int ScreenWidth()
+        {
+            return GetSystemMetrics(0);
+        }
+
+        public static int ScreenHeight()
+        {
+            return GetSystemMetrics(1);
+        }
+
+        // ¿La ventana está visible y ocupa toda la pantalla principal? (para saber cuándo un navegador a pantalla completa ya
+        // tapa lo que tiene detrás).
+        public static bool CoversScreen(IntPtr hwnd)
+        {
+            try
+            {
+                RECT r;
+                if (hwnd == IntPtr.Zero || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || !GetWindowRect(hwnd, out r))
+                {
+                    return false;
+                }
+                int sw = GetSystemMetrics(0), sh = GetSystemMetrics(1);
+                return r.Left <= 0 && r.Top <= 0 && r.Right >= sw && r.Bottom >= sh;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        // Coloca una ventana justo detrás de otra (sin moverla ni darle el foco).
+        public static void PlaceBehind(IntPtr hwnd, IntPtr front)
+        {
+            if (hwnd == IntPtr.Zero || front == IntPtr.Zero || !IsWindow(hwnd) || !IsWindow(front))
+            {
+                return;
+            }
+            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            SetWindowPos(hwnd, front, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+
+        // Coloca la ventana justo detrás de otra que está «siempre encima», quedándose también en ese plano.
+        public static void PlaceBehindTopmost(IntPtr hwnd, IntPtr front)
+        {
+            if (hwnd == IntPtr.Zero || front == IntPtr.Zero || !IsWindow(hwnd) || !IsWindow(front))
+            {
+                return;
+            }
+            SetWindowPos(hwnd, front, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+
         // Sube la ventana al plano "siempre encima" sin darle el foco.
         public static void RaiseTopmostNoActivate(IntPtr hwnd)
         {
@@ -397,11 +480,13 @@ namespace ConsoleOverlay
 
             bool a1 = false;
             bool a2 = false;
-            if (fgThread != 0 && fgThread != curThread)
+            // Con un juego que «no responde» (cargando), unirse a su cola de entrada bloqueaba también la del menú: la ventana
+            // del menú se quedaba en blanco. A una ventana colgada no se le hace el truco; basta con SetForegroundWindow.
+            if (fgThread != 0 && fgThread != curThread && !IsHung(fg))
             {
                 a1 = AttachThreadInput(curThread, fgThread, true);
             }
-            if (targetThread != 0 && targetThread != curThread && targetThread != fgThread)
+            if (targetThread != 0 && targetThread != curThread && targetThread != fgThread && !IsHung(hwnd))
             {
                 a2 = AttachThreadInput(curThread, targetThread, true);
             }
@@ -673,6 +758,9 @@ namespace ConsoleOverlay
         private static readonly ILogger logger = LogManager.GetLogger();
 
         // Devuelve cuántas sesiones de audio de esos procesos se han tocado. Con fullVolume también sube su volumen al máximo.
+        // Recorre TODAS las salidas de audio activas, no solo la predeterminada: si la salida cambia mientras el juego está
+        // silenciado (se apaga la tele, se elige otra salida), la sesión del juego sigue en la salida anterior y hay que quitarle
+        // el silencio allí; si no, el juego se queda mudo.
         public static int SetMute(IEnumerable<int> pids, bool mute, bool fullVolume = false)
         {
             int touched = 0;
@@ -683,17 +771,73 @@ namespace ConsoleOverlay
             }
 
             IMMDeviceEnumerator enumerator = null;
-            IMMDevice device = null;
-            IAudioSessionManager2 manager = null;
-            IAudioSessionEnumerator sessions = null;
+            IMMDeviceCollection all = null;
             try
             {
                 // Se crea por CLSID (en vez de "new" de la clase COM): evita el InvalidCastException
                 // que aparecía al convertir el objeto cuando el hilo no es STA.
                 Type enumType = Type.GetTypeFromCLSID(new Guid("BCDE0395-E52F-467C-8E3D-C4579291692E"));
                 enumerator = (IMMDeviceEnumerator)Activator.CreateInstance(enumType);
-                Marshal.ThrowExceptionForHR(enumerator.GetDefaultAudioEndpoint(0, 1, out device));
 
+                int devices = 0;
+                uint n = 0;
+                if (enumerator.EnumAudioEndpoints(0, 1, out all) == 0 && all != null && all.GetCount(out n) == 0)
+                {
+                    for (uint d = 0; d < n; d++)
+                    {
+                        IMMDevice dev = null;
+                        try
+                        {
+                            if (all.Item(d, out dev) == 0 && dev != null)
+                            {
+                                devices++;
+                                touched += SetMuteOnDevice(dev, wanted, mute, fullVolume);
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            logger.Warn(ex, "No se pudo cambiar el silencio en una salida de audio");
+                        }
+                        finally
+                        {
+                            if (dev != null) Marshal.ReleaseComObject(dev);
+                        }
+                    }
+                }
+                if (devices == 0)
+                {
+                    // No se pudieron enumerar las salidas: se usa solo la predeterminada, como antes.
+                    IMMDevice def = null;
+                    try
+                    {
+                        Marshal.ThrowExceptionForHR(enumerator.GetDefaultAudioEndpoint(0, 1, out def));
+                        touched += SetMuteOnDevice(def, wanted, mute, fullVolume);
+                    }
+                    finally
+                    {
+                        if (def != null) Marshal.ReleaseComObject(def);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                logger.Warn(ex, "No se pudo cambiar el silencio del juego");
+            }
+            finally
+            {
+                if (all != null) Marshal.ReleaseComObject(all);
+                if (enumerator != null) Marshal.ReleaseComObject(enumerator);
+            }
+            return touched;
+        }
+
+        private static int SetMuteOnDevice(IMMDevice device, HashSet<int> wanted, bool mute, bool fullVolume)
+        {
+            int touched = 0;
+            IAudioSessionManager2 manager = null;
+            IAudioSessionEnumerator sessions = null;
+            try
+            {
                 Guid iid = typeof(IAudioSessionManager2).GUID;
                 object o;
                 Marshal.ThrowExceptionForHR(device.Activate(ref iid, 23, IntPtr.Zero, out o));
@@ -745,16 +889,10 @@ namespace ConsoleOverlay
                     }
                 }
             }
-            catch (Exception ex)
-            {
-                logger.Warn(ex, "No se pudo cambiar el silencio del juego");
-            }
             finally
             {
                 if (sessions != null) Marshal.ReleaseComObject(sessions);
                 if (manager != null) Marshal.ReleaseComObject(manager);
-                if (device != null) Marshal.ReleaseComObject(device);
-                if (enumerator != null) Marshal.ReleaseComObject(enumerator);
             }
             return touched;
         }
@@ -839,6 +977,69 @@ namespace ConsoleOverlay
             return result;
         }
 
+        // Nombre del dispositivo de audio de salida predeterminado (p. ej. «Altavoces (Realtek Audio)»), leído del registro de Windows. null si no se sabe.
+        internal static string DefaultAudioDeviceName()
+        {
+            IMMDeviceEnumerator enumerator = null;
+            IMMDevice device = null;
+            try
+            {
+                Type enumType = Type.GetTypeFromCLSID(new Guid("BCDE0395-E52F-467C-8E3D-C4579291692E"));
+                enumerator = (IMMDeviceEnumerator)Activator.CreateInstance(enumType);
+                if (enumerator.GetDefaultAudioEndpoint(0, 1, out device) != 0 || device == null)
+                {
+                    return null;
+                }
+                string id;
+                if (device.GetId(out id) != 0 || string.IsNullOrEmpty(id))
+                {
+                    return null;
+                }
+                int dot = id.LastIndexOf('.');
+                string guid = dot >= 0 ? id.Substring(dot + 1) : id;
+                // Playnite es un proceso de 32 bits: sin pedir la vista de 64 bits, Windows redirige HKLM\SOFTWARE a WOW6432Node,
+                // donde esta clave no existe (por eso el nombre no salía nunca).
+                using (Microsoft.Win32.RegistryKey hklm = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine, Microsoft.Win32.RegistryView.Registry64))
+                using (Microsoft.Win32.RegistryKey key = hklm.OpenSubKey(
+                    @"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render\" + guid + @"\Properties"))
+                {
+                    if (key == null)
+                    {
+                        return null;
+                    }
+                    // Como lo enseña Windows: «Altavoces (NVIDIA High Definition Audio)».
+                    string desc = key.GetValue("{a45c254e-df1c-4efd-8020-67d146a850e0},2") as string;
+                    string iface = key.GetValue("{b3f8fa53-0004-438e-9003-51a46e139bfc},6") as string;
+                    if (string.IsNullOrEmpty(desc))
+                    {
+                        return string.IsNullOrEmpty(iface) ? null : iface;
+                    }
+                    return string.IsNullOrEmpty(iface) || desc.IndexOf(iface, StringComparison.OrdinalIgnoreCase) >= 0 ? desc : desc + " (" + iface + ")";
+                }
+            }
+            catch
+            {
+                return null;
+            }
+            finally
+            {
+                try
+                {
+                    if (device != null)
+                    {
+                        Marshal.ReleaseComObject(device);
+                    }
+                    if (enumerator != null)
+                    {
+                        Marshal.ReleaseComObject(enumerator);
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+
         [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
         private class MMDeviceEnumeratorComObject
         {
@@ -847,11 +1048,18 @@ namespace ConsoleOverlay
         [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         private interface IMMDeviceEnumerator
         {
-            [PreserveSig] int EnumAudioEndpoints(int dataFlow, int dwStateMask, out IntPtr ppDevices);
+            [PreserveSig] int EnumAudioEndpoints(int dataFlow, int dwStateMask, out IMMDeviceCollection ppDevices);
             [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppEndpoint);
             [PreserveSig] int GetDevice([MarshalAs(UnmanagedType.LPWStr)] string pwstrId, out IMMDevice ppDevice);
             [PreserveSig] int RegisterEndpointNotificationCallback(IntPtr pClient);
             [PreserveSig] int UnregisterEndpointNotificationCallback(IntPtr pClient);
+        }
+
+        [ComImport, Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IMMDeviceCollection
+        {
+            [PreserveSig] int GetCount(out uint pcDevices);
+            [PreserveSig] int Item(uint nDevice, out IMMDevice ppDevice);
         }
 
         [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]

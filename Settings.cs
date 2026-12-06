@@ -1,4 +1,6 @@
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.Linq;
 using Playnite.SDK;
 using Playnite.SDK.Data;
 
@@ -38,6 +40,17 @@ namespace ConsoleOverlay
         private int elevatedMode = 0;
         private bool pauseGame = true;
         private bool showMusic = true;
+        private bool alwaysShowDownloads = false;
+        private bool downloadsDefault140;   // ya se aplicó una vez el nuevo valor por defecto de «Mostrar siempre Descargas» (1.4.0) // la fila solo aparece si Console Update Center está instalado
+        private bool captureToasts = true;
+        private bool unlockToast;
+        private bool guideVideo;
+        private bool guideAi;
+        private string guideBrowser = "playnite";
+        private string guideBrowserPath = "";
+        private string aiUrl = "https://co-guia-ia.carlos-galcan.workers.dev/";
+        private string ytDlpPath = "";
+        private bool askSwitchGame = true;
         private bool showRecents = true;
         private bool skipEmulatedGames = false;
         private string musicPlayer = "";
@@ -67,6 +80,313 @@ namespace ConsoleOverlay
         public bool UseChordButton { get => useChordButton; set => SetValue(ref useChordButton, value); }
         // Start + LB mantenidos 1,5 s: cierra el juego (como Finalizar juego, sin confirmación). Desactivado por defecto.
         public bool UseCloseChord { get => useCloseChord; set => SetValue(ref useCloseChord, value); }
+        // Aviso de versión nueva: una consulta al día al installer.yaml del proyecto en GitHub. Solo avisa, no descarga nada.
+        public bool CheckForUpdates { get => checkForUpdates; set => SetValue(ref checkForUpdates, value); }
+        private bool checkForUpdates = true;
+        public long LastUpdateCheckTicks { get; set; }
+        public string LastNotifiedVersion { get; set; } = "";
+        // Ruta de mpv.exe (opcional): si está vacía se busca solo.
+        public string MpvPath
+        {
+            get => mpvPath;
+            set
+            {
+                SetValue(ref mpvPath, value ?? "");
+                OnPropertyChanged(nameof(MpvStatus));
+            }
+        }
+        private string mpvPath = "";
+
+        [DontSerialize]
+        public string MpvStatus
+        {
+            get
+            {
+                string found = ClipPlayer.Find(mpvPath);
+                return found != null
+                    ? Loc.T("mpv encontrado: {0}", found)
+                    : Loc.T("mpv no encontrado: los clips se abrirán con el reproductor de Windows. Descárgalo de mpv.io y elige aquí su mpv.exe.");
+            }
+        }
+        // Fuente de logros: "auto" (AW Next si responde y conoce el juego; si no, Playnite Achievements), "awnext", "playnite" o "none".
+        public string AchievementSource
+        {
+            get => achievementSource;
+            set
+            {
+                SetValue(ref achievementSource, string.IsNullOrEmpty(value) ? "auto" : value);
+                OnPropertyChanged(nameof(AwStatus));
+            }
+        }
+        private string achievementSource = "auto";
+        public int AwPort { get => awPort; set => SetValue(ref awPort, value < 1 || value > 65535 ? 8082 : value); }
+        private int awPort = 8082;
+        public string AwLogin { get => awLogin; set => SetValue(ref awLogin, value ?? ""); }
+        private string awLogin = "";
+
+        [DontSerialize]
+        public List<LangOption> AchievementSourceOptions
+        {
+            get
+            {
+                return new List<LangOption>
+                {
+                    new LangOption { Code = "auto", Name = Loc.T("Automático") },
+                    new LangOption { Code = "awnext", Name = "Achievement Watcher Next" },
+                    new LangOption { Code = "playnite", Name = "Playnite Achievements" },
+                    new LangOption { Code = "none", Name = Loc.T("Ninguna") }
+                };
+            }
+        }
+
+        [DontSerialize]
+        public string AwStatus
+        {
+            get
+            {
+                if (achievementSource == "none")
+                {
+                    return Loc.T("Logros desactivados");
+                }
+                if (achievementSource == "playnite")
+                {
+                    return Loc.T("Se usa Playnite Achievements");
+                }
+                if (AwNextClient.Instance.State == AwState.Connected)
+                {
+                    return Loc.T("Conectado a AW Next");
+                }
+                string t = Loc.T("No detectado");
+                return achievementSource == "auto" ? t + " · " + Loc.T("Se usa Playnite Achievements") : t;
+            }
+        }
+
+        public void RefreshAwStatus()
+        {
+            OnPropertyChanged(nameof(AwStatus));
+        }
+
+        // Antiguo interruptor «Select + RB = clip»: al cargar se convierte en ClipChord = «rb» y se apaga.
+        public bool UseClipChord { get => useClipChord; set => SetValue(ref useClipChord, value); }
+        private bool useClipChord = false;
+
+        // Combinaciones de mando (Select + botón, mantenido 0,7 s) que lanzan capturas sin abrir el menú ni pausar el juego.
+        // Valores: "" (ninguna), "rb", "lb", "x" o "y".
+        public string ClipChord { get => clipChord; set => SetValue(ref clipChord, NormChord(value)); }
+        private string clipChord = "";
+        public string RecordChord { get => recordChord; set => SetValue(ref recordChord, NormChord(value)); }
+        private string recordChord = "";
+        public string ScreenshotChord { get => screenshotChord; set => SetValue(ref screenshotChord, NormChord(value)); }
+        private string screenshotChord = "";
+
+        private static string NormChord(string v)
+        {
+            v = (v ?? "").Trim().ToLowerInvariant();
+            return v == "rb" || v == "lb" || v == "x" || v == "y" ? v : "";
+        }
+
+        [DontSerialize]
+        public List<LangOption> PadChordOptions
+        {
+            get
+            {
+                return new List<LangOption>
+                {
+                    new LangOption { Code = "", Name = Loc.T("Ninguno") },
+                    new LangOption { Code = "rb", Name = "Select + RB" },
+                    new LangOption { Code = "lb", Name = "Select + LB" },
+                    new LangOption { Code = "x", Name = "Select + X" },
+                    new LangOption { Code = "y", Name = "Select + Y" }
+                };
+            }
+        }
+
+        // ---------- Aspecto del menú (1.4.0) ----------
+        // Perfil de filas: «full» (todas), «minimal» (solo lo básico) o «custom» (lo que se haya elegido a mano).
+        public string MenuProfile
+        {
+            get => menuProfile;
+            set
+            {
+                string old = menuProfile;
+                SetValue(ref menuProfile, string.IsNullOrEmpty(value) ? "full" : value);
+                if (!applying && menuProfile != old)
+                {
+                    ApplyRowProfile(menuProfile);
+                }
+            }
+        }
+        private string menuProfile = "full";
+        // Orden y filas ocultas, como listas de identificadores (no de posiciones).
+        public List<string> MenuRowOrder { get; set; } = new List<string>();
+        public List<string> MenuRowHidden { get; set; } = new List<string>();
+        // «minimal» = solo la fila enfocada lleva pastilla (por defecto); «cards» = tarjetas como en versiones anteriores.
+        public string MenuRowStyle { get => menuRowStyle; set => SetValue(ref menuRowStyle, value == "cards" ? "cards" : "minimal"); }
+        private string menuRowStyle = "minimal";
+        // «rows» = un color por fila; blue, violet, green, orange, pink, teal, white = un único acento.
+        public string MenuRowAccent { get => menuRowAccent; set => SetValue(ref menuRowAccent, string.IsNullOrEmpty(value) ? "rows" : value); }
+        private string menuRowAccent = "rows";
+        public string MenuTextSize { get => menuTextSize; set => SetValue(ref menuTextSize, string.IsNullOrEmpty(value) ? "normal" : value); }
+        private string menuTextSize = "normal";
+        public string MenuListWidth { get => menuListWidth; set => SetValue(ref menuListWidth, string.IsNullOrEmpty(value) ? "narrow" : value); }
+        private string menuListWidth = "narrow";
+        public bool MenuShowDesc { get => menuShowDesc; set => SetValue(ref menuShowDesc, value); }
+        private bool menuShowDesc = true;
+        public bool MenuSeparators { get => menuSeparators; set => SetValue(ref menuSeparators, value); }
+        private bool menuSeparators = true;
+        public bool MenuReducedMotion { get => menuReducedMotion; set => SetValue(ref menuReducedMotion, value); }
+        private bool menuReducedMotion = false;
+
+        [DontSerialize]
+        public ObservableCollection<MenuRowItem> MenuRows { get; } = new ObservableCollection<MenuRowItem>();
+        private bool rowsBusy;
+
+        [DontSerialize]
+        public List<LangOption> MenuProfileOptions
+        {
+            get
+            {
+                return new List<LangOption>
+                {
+                    new LangOption { Code = "full", Name = Loc.T("Completo") },
+                    new LangOption { Code = "minimal", Name = Loc.T("Mínimo") },
+                    new LangOption { Code = "custom", Name = Loc.T("Personalizado") }
+                };
+            }
+        }
+
+        [DontSerialize]
+        public List<LangOption> MenuRowStyleOptions
+        {
+            get
+            {
+                return new List<LangOption>
+                {
+                    new LangOption { Code = "minimal", Name = Loc.T("Minimalista") },
+                    new LangOption { Code = "cards", Name = Loc.T("Tarjetas") }
+                };
+            }
+        }
+
+        [DontSerialize]
+        public List<LangOption> MenuRowAccentOptions
+        {
+            get
+            {
+                return new List<LangOption>
+                {
+                    new LangOption { Code = "rows", Name = Loc.T("Un color por fila") },
+                    new LangOption { Code = "blue", Name = Loc.T("Azul") },
+                    new LangOption { Code = "violet", Name = Loc.T("Violeta") },
+                    new LangOption { Code = "green", Name = Loc.T("Verde") },
+                    new LangOption { Code = "orange", Name = Loc.T("Naranja") },
+                    new LangOption { Code = "pink", Name = Loc.T("Rosa") },
+                    new LangOption { Code = "teal", Name = Loc.T("Turquesa") },
+                    new LangOption { Code = "white", Name = Loc.T("Gris") },
+                    new LangOption { Code = "classic", Name = Loc.T("Blanco (clásico)") }
+                };
+            }
+        }
+
+        [DontSerialize]
+        public List<LangOption> MenuTextSizeOptions
+        {
+            get
+            {
+                return new List<LangOption>
+                {
+                    new LangOption { Code = "normal", Name = Loc.T("Normal") },
+                    new LangOption { Code = "large", Name = Loc.T("Grande") },
+                    new LangOption { Code = "xlarge", Name = Loc.T("Muy grande") }
+                };
+            }
+        }
+
+        [DontSerialize]
+        public List<LangOption> MenuListWidthOptions
+        {
+            get
+            {
+                return new List<LangOption>
+                {
+                    new LangOption { Code = "narrow", Name = Loc.T("Estrecho") },
+                    new LangOption { Code = "normal", Name = Loc.T("Normal") },
+                    new LangOption { Code = "wide", Name = Loc.T("Ancho") }
+                };
+            }
+        }
+
+        // Vuelve a llenar la lista editable a partir de los identificadores guardados.
+        internal void RebuildRows()
+        {
+            rowsBusy = true;
+            try
+            {
+                MenuRows.Clear();
+                List<string> hidden = MenuRowHidden ?? new List<string>();
+                foreach (string id in MenuLook.EffectiveOrder(MenuRowOrder))
+                {
+                    MenuRowDef d = MenuLook.Def(id);
+                    MenuRows.Add(new MenuRowItem(this, d.Id, Loc.T(d.Name), d.CanHide, !d.CanHide || !hidden.Contains(id)));
+                }
+            }
+            finally
+            {
+                rowsBusy = false;
+            }
+        }
+
+        // Tras tocar la lista a mano: se guardan los identificadores y el perfil pasa a «Personalizado».
+        internal void RowsEdited()
+        {
+            if (rowsBusy)
+            {
+                return;
+            }
+            MenuRowOrder = MenuRows.Select(r => r.Id).ToList();
+            MenuRowHidden = MenuRows.Where(r => r.CanHide && !r.Visible).Select(r => r.Id).ToList();
+            bool was = applying;
+            applying = true;
+            try
+            {
+                MenuProfile = "custom";
+            }
+            finally
+            {
+                applying = was;
+            }
+        }
+
+        public void MoveRow(MenuRowItem item, int delta)
+        {
+            int i = MenuRows.IndexOf(item);
+            int j = i + delta;
+            if (i < 0 || j < 0 || j >= MenuRows.Count)
+            {
+                return;
+            }
+            MenuRows.Move(i, j);
+            RowsEdited();
+        }
+
+        private void ApplyRowProfile(string profile)
+        {
+            if (profile == "full")
+            {
+                MenuRowOrder = MenuLook.Rows.Select(r => r.Id).ToList();
+                MenuRowHidden = new List<string>();
+            }
+            else if (profile == "minimal")
+            {
+                MenuRowOrder = MenuLook.Rows.Select(r => r.Id).ToList();
+                MenuRowHidden = MenuLook.Rows.Where(r => r.CanHide && !r.InMinimal).Select(r => r.Id).ToList();
+            }
+            else
+            {
+                return;
+            }
+            RebuildRows();
+        }
         // Aviso de "así se abre el menú" ya mostrado.
         public bool FirstRunDone { get => firstRunDone; set => SetValue(ref firstRunDone, value); }
         public string ButtonStyle { get => buttonStyle; set => SetValue(ref buttonStyle, value); }
@@ -131,6 +451,59 @@ namespace ConsoleOverlay
         // Panel «Cambiar a» (los 3 últimos juegos) al seleccionar «Finalizar juego».
         public bool ShowRecents { get => showRecents; set => SetValue(ref showRecents, value); }
         public bool ShowMusic { get => showMusic; set => SetValue(ref showMusic, value); }
+        // Mostrar siempre la fila «Descargas» (Console Update Center), aunque no haya nada en curso ni pendiente.
+        // Aviso discreto arriba al centro al grabar, guardar un clip o capturar la pantalla.
+        // Aviso propio al desbloquear un logro (con Achievement Watcher Next). Desactivado: Playnite Achievements ya puede mostrar el suyo.
+        public bool UnlockToast { get => unlockToast; set => SetValue(ref unlockToast, value); }
+        // Ayuda en logros pendientes (todo opcional y desactivado): guía en vídeo con yt-dlp + mpv, y resumen con IA.
+        public bool GuideVideo { get => guideVideo; set => SetValue(ref guideVideo, value); }
+        public bool GuideAi { get => guideAi; set => SetValue(ref guideAi, value); }
+        // Navegador de la búsqueda de ayuda: «playnite» (por defecto; hoy es una ventana propia de Edge o Chrome, el código se conserva
+        // por compatibilidad con ajustes guardados) o «system» (el del PC, con ruta propia opcional).
+        public string GuideBrowser { get => guideBrowser; set => SetValue(ref guideBrowser, value == "system" ? "system" : "playnite"); }
+        public string GuideBrowserPath { get => guideBrowserPath; set => SetValue(ref guideBrowserPath, value ?? ""); }
+
+        [DontSerialize]
+        public List<LangOption> GuideBrowserOptions
+        {
+            get
+            {
+                return new List<LangOption>
+                {
+                    new LangOption { Code = "playnite", Name = Loc.T("Ventana propia (Edge o Chrome)") },
+                    new LangOption { Code = "system", Name = Loc.T("Navegador del PC") }
+                };
+            }
+        }
+        public string AiUrl { get => aiUrl; set => SetValue(ref aiUrl, value ?? ""); }
+        public string YtDlpPath
+        {
+            get => ytDlpPath;
+            set
+            {
+                SetValue(ref ytDlpPath, value ?? "");
+                OnPropertyChanged(nameof(YtDlpStatus));
+            }
+        }
+
+        [DontSerialize]
+        public string YtDlpStatus
+        {
+            get
+            {
+                string found = GuideHelp.FindYtDlp(ClipPlayer.Find(mpvPath), ytDlpPath);
+                return found != null
+                    ? Loc.T("yt-dlp encontrado: {0}", found)
+                    : Loc.T("yt-dlp no encontrado. Instálalo con «winget install yt-dlp» o elige aquí su yt-dlp.exe.");
+            }
+        }
+        // Al abrir otro juego desde Playnite con uno ya abierto, pregunta si se cierra el anterior.
+        public bool AskSwitchGame { get => askSwitchGame; set => SetValue(ref askSwitchGame, value); }
+        public bool CaptureToasts { get => captureToasts; set => SetValue(ref captureToasts, value); }
+        public bool AlwaysShowDownloads { get => alwaysShowDownloads; set => SetValue(ref alwaysShowDownloads, value); }
+        public bool DownloadsDefault140 { get => downloadsDefault140; set => SetValue(ref downloadsDefault140, value); }
+        private bool downloadsStartKey140;
+        public bool DownloadsStartKey140 { get => downloadsStartKey140; set => SetValue(ref downloadsStartKey140, value); }
         // Reproductores que se pueden abrir desde el menú cuando no suena nada. Una línea por reproductor: Nombre|ruta o enlace (spotify:).
         public string MusicApps { get => musicApps; set => SetValue(ref musicApps, value ?? ""); }
 
@@ -179,10 +552,22 @@ namespace ConsoleOverlay
         public string GalleryKeys { get => galleryKeys; set => SetValue(ref galleryKeys, value); }
 
         [DontSerialize]
-        public List<string> PresetOptions { get; } = new List<string>
+        public List<LangOption> PresetOptions
         {
-            "Ninguno", "GameHQ", "NVIDIA App", "Steam", "Xbox Game Bar", "Personalizado"
-        };
+            get
+            {
+                // Code = valor que se guarda (no cambia entre versiones); Name = lo que se ve, ya traducido.
+                return new List<LangOption>
+                {
+                    new LangOption { Code = "Ninguno", Name = Loc.T("Ninguno") },
+                    new LangOption { Code = "GameHQ", Name = "GameHQ" },
+                    new LangOption { Code = "NVIDIA App", Name = "NVIDIA App" },
+                    new LangOption { Code = "Steam", Name = "Steam" },
+                    new LangOption { Code = "Xbox Game Bar", Name = "Xbox Game Bar" },
+                    new LangOption { Code = "Personalizado", Name = Loc.T("Personalizado") }
+                };
+            }
+        }
 
         // Atajos habituales de cada programa. Son editables: cada usuario puede haberlos cambiado.
         private void ApplyPreset(string preset)
@@ -246,9 +631,37 @@ namespace ConsoleOverlay
         {
             this.plugin = plugin;
             ConsoleOverlaySettings saved = plugin.LoadPluginSettings<ConsoleOverlaySettings>();
+            bool migrated = false;
             if (saved != null)
             {
                 CopyFrom(saved);
+                // 1.4.0: sin descargas, Descargas se abre con Start y la fila ya no hace falta. Una compilación previa de la 1.4.0
+                // dejó «Mostrar siempre Descargas» activado a la fuerza (DownloadsDefault140); se deshace una sola vez.
+                if (DownloadsDefault140 && !DownloadsStartKey140)
+                {
+                    AlwaysShowDownloads = false;
+                    migrated = true;
+                }
+                if (!DownloadsStartKey140)
+                {
+                    DownloadsStartKey140 = true;
+                    migrated = true;
+                }
+            }
+            else
+            {
+                DownloadsStartKey140 = true;
+            }
+            RebuildRows();
+            if (migrated)
+            {
+                try
+                {
+                    plugin.SavePluginSettings(this);
+                }
+                catch
+                {
+                }
             }
         }
 
@@ -289,6 +702,18 @@ namespace ConsoleOverlay
             ElevatedMode = o.ElevatedMode;
             PauseGame = o.PauseGame;
             ShowMusic = o.ShowMusic;
+            AlwaysShowDownloads = o.AlwaysShowDownloads;
+            DownloadsDefault140 = o.DownloadsDefault140;
+            DownloadsStartKey140 = o.DownloadsStartKey140;
+            CaptureToasts = o.CaptureToasts;
+            UnlockToast = o.UnlockToast;
+            GuideVideo = o.GuideVideo;
+            GuideAi = o.GuideAi;
+            GuideBrowser = o.GuideBrowser;
+            GuideBrowserPath = o.GuideBrowserPath ?? "";
+            AiUrl = o.AiUrl ?? "";
+            YtDlpPath = o.YtDlpPath ?? "";
+            AskSwitchGame = o.AskSwitchGame;
             ShowRecents = o.ShowRecents;
             SkipEmulatedGames = o.SkipEmulatedGames;
             MusicPlayer = o.MusicPlayer ?? "";
@@ -309,14 +734,44 @@ namespace ConsoleOverlay
             UseGuideButton = o.UseGuideButton;
             UseChordButton = o.UseChordButton;
             UseCloseChord = o.UseCloseChord;
+            UseClipChord = o.UseClipChord;
+            ClipChord = o.ClipChord;
+            RecordChord = o.RecordChord;
+            ScreenshotChord = o.ScreenshotChord;
+            if (UseClipChord)
+            {
+                // Migración del interruptor antiguo.
+                if (string.IsNullOrEmpty(ClipChord))
+                {
+                    ClipChord = "rb";
+                }
+                UseClipChord = false;
+            }
+            AchievementSource = o.AchievementSource;
+            AwPort = o.AwPort;
+            AwLogin = o.AwLogin ?? "";
+            MpvPath = o.MpvPath ?? "";
+            CheckForUpdates = o.CheckForUpdates;
+            LastUpdateCheckTicks = o.LastUpdateCheckTicks;
+            LastNotifiedVersion = o.LastNotifiedVersion ?? "";
             FirstRunDone = o.FirstRunDone;
             ButtonStyle = string.IsNullOrEmpty(o.ButtonStyle) ? "Auto" : o.ButtonStyle;
             Language = o.Language;
             MenuColors = o.MenuColors;
             MenuFont = o.MenuFont;
+            MenuRowOrder = new List<string>(o.MenuRowOrder ?? new List<string>());
+            MenuRowHidden = new List<string>(o.MenuRowHidden ?? new List<string>());
+            MenuRowStyle = o.MenuRowStyle;
+            MenuRowAccent = o.MenuRowAccent;
+            MenuTextSize = o.MenuTextSize;
+            MenuListWidth = o.MenuListWidth;
+            MenuShowDesc = o.MenuShowDesc;
+            MenuSeparators = o.MenuSeparators;
+            MenuReducedMotion = o.MenuReducedMotion;
             applying = true;
             try
             {
+                MenuProfile = o.MenuProfile;
                 CapturePreset = string.IsNullOrEmpty(o.CapturePreset) ? "Ninguno" : o.CapturePreset;
                 ScreenshotKeys = o.ScreenshotKeys ?? "";
                 ClipKeys = o.ClipKeys ?? "";
@@ -327,10 +782,12 @@ namespace ConsoleOverlay
             {
                 applying = false;
             }
+            RebuildRows();
         }
 
         public void BeginEdit()
         {
+            RebuildRows(); // los nombres se traducen al idioma actual
             editingClone = new ConsoleOverlaySettings();
             editingClone.CopyFrom(this);
         }
@@ -381,6 +838,39 @@ namespace ConsoleOverlay
                 errors.Add(Loc.T("Los comandos de reiniciar y apagar no pueden estar vacíos."));
             }
             return errors.Count == 0;
+        }
+    }
+
+    // Una fila de la lista editable «Filas del menú» (casilla de visibilidad y orden).
+    public sealed class MenuRowItem : ObservableObject
+    {
+        private readonly ConsoleOverlaySettings owner;
+        private bool visible;
+        public string Id { get; private set; }
+        public string Name { get; private set; }
+        public bool CanHide { get; private set; }
+
+        public bool Visible
+        {
+            get => visible;
+            set
+            {
+                if (visible == value)
+                {
+                    return;
+                }
+                SetValue(ref visible, value);
+                owner.RowsEdited();
+            }
+        }
+
+        public MenuRowItem(ConsoleOverlaySettings owner, string id, string name, bool canHide, bool visible)
+        {
+            this.owner = owner;
+            Id = id;
+            Name = name;
+            CanHide = canHide;
+            this.visible = visible;
         }
     }
 }

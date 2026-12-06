@@ -6,13 +6,18 @@ Un menú superpuesto al estilo consola para Playnite. Pulsa el botón Guide/PS d
 
 [Demo video](https://github.com/user-attachments/assets/c1fa10e1-2e8a-4d91-9ffb-3c2d7784b276)
 
-![Menú principal](docs/screenshots/menu.png)
+![Menú principal](docs/screenshots/v140_menu.png)
+![Logros](docs/screenshots/v140_achievements.png)
+![Detalle de un logro](docs/screenshots/v140_achievement_detail.png)
+![Ayuda para un logro pendiente](docs/screenshots/v140_achievement_help.png)
+![Guía en vídeo dentro del menú](docs/screenshots/v140_video_guide.png)
+![Resumen con IA](docs/screenshots/v140_ai_summary.png)
+![Descargas (Console Update Center)](docs/screenshots/v140_downloads.png)
+![Pantalla de confirmación](docs/screenshots/v140_confirm.png)
 ![Tarjeta de música](docs/screenshots/music.png)
-![Logros](docs/screenshots/achievements_2.png)
 ![Cambiar a](docs/screenshots/changeto.png)
 ![Galería de capturas](docs/screenshots/captures.png)
 ![Galería de capturas 2](docs/screenshots/captures_2.png)
-![Menú de energía](docs/screenshots/power.png)
 
 https://github.com/user-attachments/assets/9ddb563b-5aff-49cf-886e-8047f501044a
 

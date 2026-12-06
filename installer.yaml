@@ -1,5 +1,19 @@
 AddonId: ConsoleOverlay_galcn10
 Packages:
+  - Version: 1.4.0
+    RequiredApiVersion: 6.15.0
+    ReleaseDate: 2026-12-06
+    PackageUrl: https://github.com/galcn10/ConsoleOverlay/releases/download/v1.4.0/ConsoleOverlay_1_4_0.pext
+    Changelog:
+      - Redesigned main menu with a "Now playing" card, a large last-frame thumbnail and a background that keeps the game's colours.
+      - New achievements screen with metallic trophies, tabs and a detail card with the unlock screenshot.
+      - Achievement Watcher Next 3.x as a live achievements source, next to Playnite Achievements.
+      - Help for pending achievements (browser with controller-as-mouse; optional video guide and AI summary).
+      - New "Look" tab (rows, row style and colour, text size, list width, reduced motion). The default look has changed; the old one can be restored there.
+      - New confirmation screen, game-switch question and delete from the gallery.
+      - Console Update Center (Downloads opens with Start, on top of the menu).
+      - New-version notice with download and install in one press.
+      - Many fixes (Guide button loop, muted game, "not responding" games, AMD captures folder).
   - Version: 1.3.6
     RequiredApiVersion: 6.15.0
     ReleaseDate: 2026-11-13

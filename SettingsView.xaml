@@ -171,6 +171,22 @@
                 <TextBlock Style="{StaticResource Help}" Text="Una vibración corta confirma que el menú se ha abierto." />
             </StackPanel>
             <StackPanel Tag="row" Margin="0,0,0,16">
+                <CheckBox Style="{StaticResource Switch}" Content="Preguntar antes de abrir otro juego" IsChecked="{Binding AskSwitchGame}" />
+                <TextBlock Style="{StaticResource Help}" Text="Si abres un juego desde Playnite mientras otro sigue abierto, pregunta si quieres cerrar el anterior. Así no se juega a los dos a la vez con el mismo mando." />
+            </StackPanel>
+            <StackPanel Tag="row" Margin="0,0,0,16">
+                <CheckBox Style="{StaticResource Switch}" Content="Aviso al desbloquear un logro" IsChecked="{Binding UnlockToast}" />
+                <TextBlock Style="{StaticResource Help}" Text="Muestra un aviso dorado con sonido cuando consigues un logro mientras juegas. Necesita Achievement Watcher Next abierto. Si Playnite Achievements ya muestra sus avisos, déjalo desactivado para no verlos dos veces." />
+            </StackPanel>
+            <StackPanel Tag="row" Margin="0,0,0,16">
+                <CheckBox Style="{StaticResource Switch}" Content="Avisos al grabar y capturar" IsChecked="{Binding CaptureToasts}" />
+                <TextBlock Style="{StaticResource Help}" Text="Muestra un aviso discreto arriba al centro cuando empieza o termina una grabación, se guarda un clip o se hace una captura de pantalla." />
+            </StackPanel>
+            <StackPanel Tag="row" Margin="0,0,0,16">
+                <CheckBox Style="{StaticResource Switch}" Content="Mostrar siempre Descargas" IsChecked="{Binding AlwaysShowDownloads}" />
+                <TextBlock Style="{StaticResource Help}" Text="Muestra la fila «Descargas» del menú aunque no haya descargas en curso. Sin ella, Descargas se abre con el botón Start (≡ / Options / +) desde el menú. Necesita Console Update Center." />
+            </StackPanel>
+            <StackPanel Tag="row" Margin="0,0,0,16">
                 <CheckBox Style="{StaticResource Switch}" Content="Música en el menú" IsChecked="{Binding ShowMusic}" />
                 <TextBlock Style="{StaticResource Help}" Text="Música en el menú: muestra lo que suena (Spotify, SimpMusic, YouTube Music en el navegador...) y permite pausar y cambiar de canción con el mando. Usa el control de medios de Windows; no necesita cuenta ni conexión." />
             </StackPanel>
@@ -207,6 +223,92 @@
             <StackPanel Tag="row" Margin="0,0,0,16">
                 <CheckBox Style="{StaticResource Switch}" Content="Cambiar de juego desde el menú" IsChecked="{Binding ShowRecents}" />
                 <TextBlock Style="{StaticResource Help}" Text="Panel «Cambiar a»: al seleccionar «Finalizar juego», muestra los 3 últimos juegos para cambiar a uno de ellos." />
+            </StackPanel>
+            </StackPanel>
+        </TabItem>
+        <TabItem Header="Aspecto">
+            <StackPanel Margin="4,18,8,20" MaxWidth="640" HorizontalAlignment="Left">
+            <Grid Tag="row" Margin="0,0,0,16">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                <StackPanel Margin="0,0,16,0">
+                    <TextBlock Text="Perfil de filas:" FontSize="14" VerticalAlignment="Center" />
+                    <TextBlock Style="{StaticResource Help}" Text="«Completo» muestra todas las filas, «Mínimo» solo lo básico y «Personalizado» lo que elijas abajo." />
+                </StackPanel>
+                <ContentControl Grid.Column="1" VerticalAlignment="Top">
+                    <ComboBox Width="160" ItemsSource="{Binding MenuProfileOptions}" DisplayMemberPath="Name" SelectedValuePath="Code" SelectedValue="{Binding MenuProfile}" />
+                </ContentControl>
+            </Grid>
+            <StackPanel Tag="row" Margin="0,0,0,16">
+                <TextBlock Text="Filas del menú" FontSize="14" />
+                <TextBlock Style="{StaticResource Help}" Text="Activa o desactiva cada fila y cámbiala de sitio con las flechas. «Volver al juego» y «Energía» no se pueden ocultar." />
+                <ItemsControl ItemsSource="{Binding MenuRows}" Margin="0,8,0,0">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <Grid Margin="0,3,0,3">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <CheckBox Style="{StaticResource Switch}" Content="{Binding Name}" IsChecked="{Binding Visible}" IsEnabled="{Binding CanHide}" />
+                                <Button Grid.Column="1" Width="34" Content="&#9650;" Tag="{Binding}" Click="RowUp_Click" />
+                                <Button Grid.Column="2" Width="34" Margin="6,0,0,0" Content="&#9660;" Tag="{Binding}" Click="RowDown_Click" />
+                            </Grid>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </StackPanel>
+            <Grid Tag="row" Margin="0,0,0,16">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                <StackPanel Margin="0,0,16,0">
+                    <TextBlock Text="Estilo de las filas:" FontSize="14" VerticalAlignment="Center" />
+                    <TextBlock Style="{StaticResource Help}" Text="Minimalista quita el fondo a las filas sin seleccionar: solo la fila enfocada lleva pastilla." />
+                </StackPanel>
+                <ContentControl Grid.Column="1" VerticalAlignment="Top">
+                    <ComboBox Width="220" ItemsSource="{Binding MenuRowStyleOptions}" DisplayMemberPath="Name" SelectedValuePath="Code" SelectedValue="{Binding MenuRowStyle}" />
+                </ContentControl>
+            </Grid>
+            <Grid Tag="row" Margin="0,0,0,16">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                <StackPanel Margin="0,0,16,0">
+                    <TextBlock Text="Color de las filas:" FontSize="14" VerticalAlignment="Center" />
+                    <TextBlock Style="{StaticResource Help}" Text="«Un color por fila» mantiene el color propio de cada acción; los demás usan un único acento para el resaltado y los iconos. «Finalizar juego» siempre es rojo." />
+                    <TextBlock Style="{StaticResource Help}" Text="«Blanco (clásico)» deja la fila enfocada en blanco con el texto oscuro, como en las versiones anteriores. Con el estilo «Tarjetas» se ve como el menú original." />
+                </StackPanel>
+                <ContentControl Grid.Column="1" VerticalAlignment="Top">
+                    <ComboBox Width="220" ItemsSource="{Binding MenuRowAccentOptions}" DisplayMemberPath="Name" SelectedValuePath="Code" SelectedValue="{Binding MenuRowAccent}" />
+                </ContentControl>
+            </Grid>
+            <Grid Tag="row" Margin="0,0,0,16">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                <StackPanel Margin="0,0,16,0">
+                    <TextBlock Text="Tamaño del texto:" FontSize="14" VerticalAlignment="Center" />
+                    <TextBlock Style="{StaticResource Help}" Text="Pensado para la tele a distancia. Si no caben todas las filas, el menú reduce su escala solo." />
+                </StackPanel>
+                <ContentControl Grid.Column="1" VerticalAlignment="Top">
+                    <ComboBox Width="220" ItemsSource="{Binding MenuTextSizeOptions}" DisplayMemberPath="Name" SelectedValuePath="Code" SelectedValue="{Binding MenuTextSize}" />
+                </ContentControl>
+            </Grid>
+            <Grid Tag="row" Margin="0,0,0,16">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                <StackPanel Margin="0,0,16,0">
+                    <TextBlock Text="Ancho de la lista:" FontSize="14" VerticalAlignment="Center" />
+                </StackPanel>
+                <ContentControl Grid.Column="1" VerticalAlignment="Top">
+                    <ComboBox Width="220" ItemsSource="{Binding MenuListWidthOptions}" DisplayMemberPath="Name" SelectedValuePath="Code" SelectedValue="{Binding MenuListWidth}" />
+                </ContentControl>
+            </Grid>
+            <StackPanel Tag="row" Margin="0,0,0,16">
+                <CheckBox Style="{StaticResource Switch}" Content="Descripción en la fila enfocada" IsChecked="{Binding MenuShowDesc}" />
+                <TextBlock Style="{StaticResource Help}" Text="La fila activa crece un poco y muestra su descripción." />
+            </StackPanel>
+            <StackPanel Tag="row" Margin="0,0,0,16">
+                <CheckBox Style="{StaticResource Switch}" Content="Separadores entre grupos" IsChecked="{Binding MenuSeparators}" />
+                <TextBlock Style="{StaticResource Help}" Text="Una línea fina entre las filas del juego, la información y el sistema." />
+            </StackPanel>
+            <StackPanel Tag="row" Margin="0,0,0,16">
+                <CheckBox Style="{StaticResource Switch}" Content="Movimiento reducido" IsChecked="{Binding MenuReducedMotion}" />
+                <TextBlock Style="{StaticResource Help}" Text="Sin deslizamientos, zoom ni paralaje al moverte: solo fundidos suaves. Las animaciones se activan o desactivan en la pestaña Menú." />
             </StackPanel>
             </StackPanel>
         </TabItem>
@@ -267,7 +369,7 @@
                     <TextBlock Style="{StaticResource Help}" Text="Rellena los atajos habituales del programa; corrígelos si los has cambiado en él. Los que dejes vacíos no aparecen en el menú. Formato: Ctrl+Shift+S, Alt+F1, Win+Alt+PrtScn..." />
                 </StackPanel>
                 <ContentControl Grid.Column="1" VerticalAlignment="Top">
-                    <ComboBox Width="160" ItemsSource="{Binding PresetOptions}" SelectedItem="{Binding CapturePreset}" />
+                    <ComboBox Width="160" ItemsSource="{Binding PresetOptions}" DisplayMemberPath="Name" SelectedValuePath="Code" SelectedValue="{Binding CapturePreset}" />
                 </ContentControl>
             </Grid>
             <Grid Tag="row" Margin="0,0,0,16">
@@ -279,6 +381,19 @@
                     <TextBox Width="160" Text="{Binding ScreenshotKeys, UpdateSourceTrigger=PropertyChanged}" />
                 </ContentControl>
             </Grid>
+            <StackPanel Tag="row" Margin="0,0,0,16">
+                <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                    <TextBlock Text="Reproductor mpv:" FontSize="14" VerticalAlignment="Center" Margin="0,0,16,0" />
+                    <StackPanel Grid.Column="1" Orientation="Horizontal">
+                        <TextBox Width="260" Text="{Binding MpvPath, UpdateSourceTrigger=PropertyChanged}" />
+                        <Button Content="Examinar…" Margin="8,0,0,0" Padding="12,2" Click="BrowseMpv_Click" />
+                        <Button Content="Añadir mpv…" Margin="8,0,0,0" Padding="12,2" Click="AddMpv_Click" ToolTip="Copia mpv a la carpeta de datos del complemento: así no se borra al actualizar la extensión." />
+                    </StackPanel>
+                </Grid>
+                <TextBlock Style="{StaticResource Help}" Text="Opcional. Reproduce los clips dentro del menú. Si lo dejas vacío se busca en la carpeta de la extensión, en el PATH y en los sitios habituales (winget, Scoop, Chocolatey)." />
+                <TextBlock Style="{StaticResource Help}" Text="{Binding MpvStatus}" />
+            </StackPanel>
             <Grid Tag="row" Margin="0,0,0,16">
                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                 <StackPanel Margin="0,0,16,0">
@@ -286,6 +401,34 @@
                 </StackPanel>
                 <ContentControl Grid.Column="1" VerticalAlignment="Top">
                     <TextBox Width="160" Text="{Binding ClipKeys, UpdateSourceTrigger=PropertyChanged}" />
+                </ContentControl>
+            </Grid>
+            <Grid Tag="row" Margin="0,0,0,16">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                <StackPanel Margin="0,0,16,0">
+                    <TextBlock Text="Mando: guardar clip" FontSize="14" VerticalAlignment="Center" />
+                    <TextBlock Style="{StaticResource Help}" Text="Mantén Select + el botón elegido 0,7 s para lanzar la acción sin abrir el menú ni pausar el juego: así la Game Bar conserva lo que acaba de pasar y la grabación empieza antes. Usa los atajos de teclado de esta pestaña." />
+                </StackPanel>
+                <ContentControl Grid.Column="1" VerticalAlignment="Top">
+                    <ComboBox Width="160" ItemsSource="{Binding PadChordOptions}" DisplayMemberPath="Name" SelectedValuePath="Code" SelectedValue="{Binding ClipChord}" />
+                </ContentControl>
+            </Grid>
+            <Grid Tag="row" Margin="0,0,0,16">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                <StackPanel Margin="0,0,16,0">
+                    <TextBlock Text="Mando: grabar vídeo" FontSize="14" VerticalAlignment="Center" />
+                </StackPanel>
+                <ContentControl Grid.Column="1" VerticalAlignment="Top">
+                    <ComboBox Width="160" ItemsSource="{Binding PadChordOptions}" DisplayMemberPath="Name" SelectedValuePath="Code" SelectedValue="{Binding RecordChord}" />
+                </ContentControl>
+            </Grid>
+            <Grid Tag="row" Margin="0,0,0,16">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                <StackPanel Margin="0,0,16,0">
+                    <TextBlock Text="Mando: capturar pantalla" FontSize="14" VerticalAlignment="Center" />
+                </StackPanel>
+                <ContentControl Grid.Column="1" VerticalAlignment="Top">
+                    <ComboBox Width="160" ItemsSource="{Binding PadChordOptions}" DisplayMemberPath="Name" SelectedValuePath="Code" SelectedValue="{Binding ScreenshotChord}" />
                 </ContentControl>
             </Grid>
             <Grid Tag="row" Margin="0,0,0,16">
@@ -357,6 +500,86 @@
             </Grid>
             </StackPanel>
         </TabItem>
+        <TabItem Header="Logros">
+            <StackPanel Margin="4,18,8,20" MaxWidth="640" HorizontalAlignment="Left">
+            <StackPanel Tag="row" Margin="0,0,0,16">
+                <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                    <TextBlock Text="Fuente de logros:" FontSize="14" VerticalAlignment="Center" Margin="0,0,16,0" />
+                    <ComboBox Grid.Column="1" Width="250" ItemsSource="{Binding AchievementSourceOptions}" DisplayMemberPath="Name" SelectedValuePath="Code" SelectedValue="{Binding AchievementSource}" />
+                </Grid>
+                <TextBlock Style="{StaticResource Help}" Text="Automático usa Achievement Watcher Next si está abierto y conoce el juego; si no, Playnite Achievements. La conexión es en segundo plano: si no responde, el menú no espera." />
+            </StackPanel>
+            <StackPanel Tag="row" Margin="0,0,0,16">
+                <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                    <TextBlock Text="Puerto de AW Next:" FontSize="14" VerticalAlignment="Center" Margin="0,0,16,0" />
+                    <TextBox Grid.Column="1" Width="100" Text="{Binding AwPort, UpdateSourceTrigger=PropertyChanged}" />
+                </Grid>
+                <TextBlock Style="{StaticResource Help}" Text="Por defecto 8082; debe coincidir con el de Achievement Watcher Next." />
+            </StackPanel>
+            <StackPanel Tag="row" Margin="0,0,0,16">
+                <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                    <TextBlock Text="Contraseña de AW Next (opcional):" FontSize="14" VerticalAlignment="Center" Margin="0,0,16,0" />
+                    <TextBox Grid.Column="1" Width="200" Text="{Binding AwLogin, UpdateSourceTrigger=PropertyChanged}" />
+                </Grid>
+                <TextBlock Style="{StaticResource Help}" Text="Solo si la has puesto en Achievement Watcher Next. Se envía únicamente a este mismo PC (127.0.0.1)." />
+            </StackPanel>
+            <StackPanel Tag="row" Margin="0,0,0,16">
+                <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                    <TextBlock Text="Estado:" FontSize="14" VerticalAlignment="Center" Margin="0,0,12,0" />
+                    <TextBlock Grid.Column="1" Text="{Binding AwStatus}" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" TextWrapping="Wrap" />
+                </Grid>
+                <TextBlock Style="{StaticResource Help}" Text="Requiere Achievement Watcher Next 3.x abierto (el Achievement Watcher 2.x no sirve). Si Playnite Achievements tiene activados los avisos de desbloqueo, desactívalos allí para no ver avisos duplicados. Console Overlay no muestra avisos propios." />
+            </StackPanel>
+            <StackPanel Tag="row" Margin="0,0,0,16">
+                <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                    <TextBlock Text="Navegador de la ayuda:" FontSize="14" VerticalAlignment="Center" Margin="0,0,16,0" />
+                    <ComboBox Grid.Column="1" Width="250" ItemsSource="{Binding GuideBrowserOptions}" DisplayMemberPath="Name" SelectedValuePath="Code" SelectedValue="{Binding GuideBrowser}" />
+                </Grid>
+                <TextBlock Style="{StaticResource Help}" Text="Con la ventana propia, la búsqueda de un logro se abre a pantalla completa en una ventana aparte de Edge o Chrome, sin tus pestañas ni tu sesión, y B la cierra del todo. Con el del PC se abre tu navegador: B lo minimiza y vuelve al menú, e Y cierra la pestaña de la búsqueda. En los dos casos el mando hace de ratón: el stick izquierdo mueve el puntero, A pulsa, el stick derecho o la cruceta desplazan y LB / RB van atrás y adelante." />
+            </StackPanel>
+            <StackPanel Tag="row" Margin="0,0,0,16">
+                <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                    <TextBlock Text="Ruta del navegador del PC (opcional):" FontSize="14" VerticalAlignment="Center" Margin="0,0,16,0" />
+                    <TextBox Grid.Column="1" Width="260" Text="{Binding GuideBrowserPath, UpdateSourceTrigger=PropertyChanged}" />
+                </Grid>
+                <TextBlock Style="{StaticResource Help}" Text="Solo con «Navegador del PC». Vacío usa el navegador predeterminado de Windows; o pon la ruta de uno concreto (por ejemplo chrome.exe)." />
+            </StackPanel>
+            <StackPanel Tag="row" Margin="0,0,0,16">
+                <CheckBox Style="{StaticResource Switch}" Content="Guía en vídeo de los logros (experimental)" IsChecked="{Binding GuideVideo}" />
+                <TextBlock Style="{StaticResource Help}" Text="En un logro pendiente, busca una guía en vídeo y la reproduce dentro del menú, sin anuncios (X la amplía a pantalla completa). Necesita mpv y yt-dlp. Usa YouTube, así que puede ir contra sus condiciones de uso: actívalo bajo tu responsabilidad." />
+            </StackPanel>
+            <StackPanel Tag="row" Margin="0,0,0,16">
+                <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                    <TextBlock Text="Ruta de yt-dlp (opcional):" FontSize="14" VerticalAlignment="Center" Margin="0,0,16,0" />
+                    <StackPanel Grid.Column="1" Orientation="Horizontal">
+                        <TextBox Width="260" Text="{Binding YtDlpPath, UpdateSourceTrigger=PropertyChanged}" />
+                        <Button Content="Examinar…" Margin="8,0,0,0" Padding="12,2" Click="BrowseYtDlp_Click" />
+                    </StackPanel>
+                </Grid>
+                <TextBlock Style="{StaticResource Help}" Text="Si lo dejas vacío se busca en la carpeta de datos del complemento, junto a mpv y en el PATH de Windows." />
+                <TextBlock Style="{StaticResource Help}" Text="{Binding YtDlpStatus}" />
+            </StackPanel>
+            <StackPanel Tag="row" Margin="0,0,0,16">
+                <CheckBox Style="{StaticResource Switch}" Content="Resumen rápido con IA en los logros" IsChecked="{Binding GuideAi}" />
+                <TextBlock Style="{StaticResource Help}" Text="En un logro pendiente, envía el nombre del juego, del logro y su descripción (nada más) a un servicio de IA para obtener unos pasos orientativos. Puede equivocarse." />
+            </StackPanel>
+            <StackPanel Tag="row" Margin="0,0,0,16">
+                <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                    <TextBlock Text="Dirección del servicio de IA:" FontSize="14" VerticalAlignment="Center" Margin="0,0,16,0" />
+                    <TextBox Grid.Column="1" Width="260" Text="{Binding AiUrl, UpdateSourceTrigger=PropertyChanged}" />
+                </Grid>
+                <TextBlock Style="{StaticResource Help}" Text="Solo direcciones https. Puedes poner la de tu propio servicio." />
+            </StackPanel>
+            </StackPanel>
+        </TabItem>
         <TabItem Header="Avanzado">
             <StackPanel Margin="4,18,8,20" MaxWidth="640" HorizontalAlignment="Left">
             <Grid Tag="row" Margin="0,0,0,16">
@@ -391,6 +614,10 @@
             <StackPanel Tag="row" Margin="0,0,0,16">
                 <CheckBox Style="{StaticResource Switch}" Content="Modo diagnóstico" IsChecked="{Binding Diagnostics}" />
                 <TextBlock Style="{StaticResource Help}" Text="Registra en el log cuánto tarda en abrirse el menú, la galería y la vuelta al juego. Útil para informar de lentitud." />
+            </StackPanel>
+            <StackPanel Tag="row" Margin="0,0,0,16">
+                <CheckBox Style="{StaticResource Switch}" Content="Avisar de versiones nuevas" IsChecked="{Binding CheckForUpdates}" />
+                <TextBlock Style="{StaticResource Help}" Text="Comprueba una vez al día en GitHub. No envía datos ni instala nada sin tu confirmación." />
             </StackPanel>
             </StackPanel>
         </TabItem>

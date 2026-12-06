@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
@@ -38,6 +39,7 @@ namespace ConsoleOverlay
         private const int ReqHeight = 7;
         private const int ReqAudio = 5;
         private const int ReqTime = 1;
+        private const int ReqChapters = 8;
 
         public event EventHandler MediaOpened;
         public event EventHandler MediaFailed;
@@ -49,6 +51,7 @@ namespace ConsoleOverlay
         public int NaturalVideoWidth { get; private set; }
         public int NaturalVideoHeight { get; private set; }
         public bool HasAudio { get; private set; }
+        public int Chapters { get; private set; } // capítulos del vídeo abierto (0 si no tiene o aún no se sabe)
 
         public ClipLength NaturalDuration
         {
@@ -92,17 +95,41 @@ namespace ConsoleOverlay
                 source = value;
                 if (value == null)
                 {
+                    target = null;
                     Send("{\"command\":[\"stop\"]}");
                     return;
                 }
-                if (connected)
-                {
-                    Send("{\"command\":[\"loadfile\",\"" + Escape(value.LocalPath) + "\",\"replace\"]}");
-                }
+                Open(value.LocalPath);
             }
         }
 
+        // Abre un archivo o una dirección web (los vídeos de internet los resuelve mpv con yt-dlp). Sirve antes y después de arrancar mpv.
+        public void Open(string pathOrUrl)
+        {
+            target = pathOrUrl;
+            Chapters = 0;
+            lock (sync)
+            {
+                timePos = 0;
+                durationSec = 0;
+            }
+            if (connected && !string.IsNullOrEmpty(pathOrUrl))
+            {
+                Send("{\"command\":[\"loadfile\",\"" + Escape(pathOrUrl) + "\",\"replace\"]}");
+            }
+        }
+
+        // Envía una orden JSON de mpv tal cual (capítulos, volumen...).
+        public void Raw(string json)
+        {
+            Send(json);
+        }
+
+        // Opciones extra de mpv para este reproductor (se leen al arrancar el proceso).
+        public string ExtraArgs = "";
+
         private Uri source;
+        private string target;
         private IntPtr childHwnd;
         private Process proc;
         private NamedPipeClientStream pipe;
@@ -178,10 +205,70 @@ namespace ConsoleOverlay
             Send("{\"command\":[\"stop\"]}");
         }
 
+        // Ruta de mpv.exe elegida en los ajustes (vacía = buscarlo solo).
+        public static string UserPath = "";
+
         private static string ExePath()
         {
-            string dir = Path.GetDirectoryName(typeof(ClipPlayer).Assembly.Location);
-            return Path.Combine(dir ?? "", "mpv", "mpv.exe");
+            return Find(UserPath);
+        }
+
+        // Carpeta de datos del complemento (la fija Plugin al arrancar).
+        public static string DataDir = "";
+
+        // Busca mpv.exe: primero la ruta de los ajustes; después la carpeta de la extensión (mpv\\mpv.exe o junto a la dll), el PATH
+        // de Windows y los sitios habituales (Program Files, winget, Scoop, Chocolatey). Devuelve null si no lo encuentra.
+        public static string Find(string userPath)
+        {
+            try
+            {
+                List<string> tries = new List<string>();
+                if (!string.IsNullOrWhiteSpace(userPath))
+                {
+                    string u = userPath.Trim().Trim('"');
+                    tries.Add(Directory.Exists(u) ? Path.Combine(u, "mpv.exe") : u);
+                }
+                // Carpeta de datos del complemento: Playnite no la toca al actualizar (la de la extensión se reemplaza entera).
+                if (!string.IsNullOrEmpty(DataDir))
+                {
+                    tries.Add(Path.Combine(DataDir, "mpv", "mpv.exe"));
+                }
+                string dir = Path.GetDirectoryName(typeof(ClipPlayer).Assembly.Location) ?? "";
+                tries.Add(Path.Combine(dir, "mpv", "mpv.exe"));
+                tries.Add(Path.Combine(dir, "mpv.exe"));
+                string path = Environment.GetEnvironmentVariable("PATH") ?? "";
+                foreach (string p in path.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    tries.Add(Path.Combine(p.Trim().Trim('"'), "mpv.exe"));
+                }
+                string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+                string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+                string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                string common = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+                tries.Add(Path.Combine(pf, "mpv", "mpv.exe"));
+                tries.Add(Path.Combine(pf86, "mpv", "mpv.exe"));
+                tries.Add(Path.Combine(local, "Microsoft", "WinGet", "Links", "mpv.exe"));
+                tries.Add(Path.Combine(home, "scoop", "apps", "mpv", "current", "mpv.exe"));
+                tries.Add(Path.Combine(common, "chocolatey", "bin", "mpv.exe"));
+                foreach (string t in tries)
+                {
+                    try
+                    {
+                        if (!string.IsNullOrEmpty(t) && File.Exists(t))
+                        {
+                            return t;
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return null;
         }
 
         private void StartProcess()
@@ -191,9 +278,9 @@ namespace ConsoleOverlay
                 return;
             }
             string exe = ExePath();
-            if (!File.Exists(exe))
+            if (string.IsNullOrEmpty(exe) || !File.Exists(exe))
             {
-                logger.Warn("No se encuentra mpv en: " + exe);
+                logger.Warn("No se encuentra mpv (ruta de los ajustes: \"" + UserPath + "\").");
                 RaiseFailed();
                 return;
             }
@@ -207,7 +294,8 @@ namespace ConsoleOverlay
                                 " --wid=" + childHwnd.ToInt64() +
                                 " --osc=no --osd-level=0 --no-osc --no-input-default-bindings --input-vo-keyboard=no" +
                                 " --input-cursor=no --no-border --hwdec=auto --volume=100 --keep-open-pause=no" +
-                                " --input-ipc-server=\\\\.\\pipe\\" + pipeName,
+                                " --input-ipc-server=\\\\.\\pipe\\" + pipeName +
+                                (string.IsNullOrWhiteSpace(ExtraArgs) ? "" : " " + ExtraArgs.Trim()),
                     UseShellExecute = false,
                     CreateNoWindow = true
                 };
@@ -271,9 +359,10 @@ namespace ConsoleOverlay
                 wt.Start();
                 connected = true;
                 Send("{\"command\":[\"observe_property\",1,\"time-pos\"]}");
-                if (source != null)
+                string first = target;
+                if (!string.IsNullOrEmpty(first))
                 {
-                    Send("{\"command\":[\"loadfile\",\"" + Escape(source.LocalPath) + "\",\"replace\"]}");
+                    Send("{\"command\":[\"loadfile\",\"" + Escape(first) + "\",\"replace\"]}");
                 }
                 using (StreamReader reader = new StreamReader(ps, Encoding.UTF8))
                 {
@@ -305,6 +394,7 @@ namespace ConsoleOverlay
                         Send("{\"command\":[\"get_property\",\"duration\"],\"request_id\":" + ReqDuration + "}");
                         Send("{\"command\":[\"get_property\",\"width\"],\"request_id\":" + ReqWidth + "}");
                         Send("{\"command\":[\"get_property\",\"height\"],\"request_id\":" + ReqHeight + "}");
+                        Send("{\"command\":[\"get_property\",\"chapters\"],\"request_id\":" + ReqChapters + "}");
                         Send("{\"command\":[\"get_property\",\"audio-codec-name\"],\"request_id\":" + ReqAudio + "}");
                         break;
                     case "end-file":
@@ -363,6 +453,9 @@ namespace ConsoleOverlay
                     {
                         NaturalVideoHeight = (int)num;
                     }
+                    break;
+                case ReqChapters:
+                    Chapters = double.TryParse(data, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out num) ? (int)num : 0;
                     break;
                 case ReqAudio:
                     // La última petición de la tanda: aquí ya están listos duración y tamaño.

@@ -6,13 +6,18 @@ A console-style overlay menu for Playnite. Press the controller's Guide/PS butto
 
 [Demo video](https://github.com/user-attachments/assets/c1fa10e1-2e8a-4d91-9ffb-3c2d7784b276)
 
-![Main menu](docs/screenshots/menu.png)
+![Main menu](docs/screenshots/v140_menu.png)
+![Achievements](docs/screenshots/v140_achievements.png)
+![Achievement detail](docs/screenshots/v140_achievement_detail.png)
+![Help for a pending achievement](docs/screenshots/v140_achievement_help.png)
+![Video guide inside the menu](docs/screenshots/v140_video_guide.png)
+![AI summary](docs/screenshots/v140_ai_summary.png)
+![Downloads (Console Update Center)](docs/screenshots/v140_downloads.png)
+![Confirmation screen](docs/screenshots/v140_confirm.png)
 ![Music card](docs/screenshots/music.png)
-![Achievements](docs/screenshots/achievements_2.png)
 ![Switch to](docs/screenshots/changeto.png)
 ![Captures gallery](docs/screenshots/captures.png)
 ![Captures gallery_2](docs/screenshots/captures_2.png)
-![Power menu](docs/screenshots/power.png)
 
 Features
 Opens in-game only, like a console. It does nothing on Playnite's home screen (unless you enable the power menu there).

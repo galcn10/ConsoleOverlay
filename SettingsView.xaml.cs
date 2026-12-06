@@ -23,10 +23,188 @@ namespace ConsoleOverlay
                     Translate(this);
                     BuildIndex();
                 }
+                StartStatusTimer();
             };
+            Unloaded += (s, e) => StopStatusTimer();
+        }
+
+        // Flechas de la lista «Filas del menú».
+        private void RowUp_Click(object sender, RoutedEventArgs e)
+        {
+            MoveRowFrom(sender, -1);
+        }
+
+        private void RowDown_Click(object sender, RoutedEventArgs e)
+        {
+            MoveRowFrom(sender, 1);
+        }
+
+        private void MoveRowFrom(object sender, int delta)
+        {
+            FrameworkElement fe = sender as FrameworkElement;
+            MenuRowItem item = fe != null ? fe.Tag as MenuRowItem : null;
+            ConsoleOverlaySettings st = DataContext as ConsoleOverlaySettings;
+            if (item != null && st != null)
+            {
+                st.MoveRow(item, delta);
+            }
         }
 
         private bool translated;
+        private System.Windows.Threading.DispatcherTimer statusTimer;
+
+        // El estado de AW Next (conectado / no detectado) cambia solo en segundo plano: se refresca mientras la ventana está abierta.
+        private void StartStatusTimer()
+        {
+            if (statusTimer != null)
+            {
+                return;
+            }
+            statusTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+            statusTimer.Tick += (s, e) =>
+            {
+                ConsoleOverlaySettings st = DataContext as ConsoleOverlaySettings;
+                if (st != null)
+                {
+                    st.RefreshAwStatus();
+                }
+            };
+            statusTimer.Start();
+        }
+
+        private void StopStatusTimer()
+        {
+            if (statusTimer != null)
+            {
+                statusTimer.Stop();
+                statusTimer = null;
+            }
+        }
+
+        // Copia la carpeta de mpv a la carpeta de datos del complemento, que Playnite no borra al actualizar la extensión.
+        private void AddMpv_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                Microsoft.Win32.OpenFileDialog dlg = new Microsoft.Win32.OpenFileDialog
+                {
+                    Title = "mpv.exe",
+                    Filter = "mpv.exe|mpv.exe",
+                    CheckFileExists = true
+                };
+                if (dlg.ShowDialog() != true)
+                {
+                    return;
+                }
+                string srcDir = System.IO.Path.GetDirectoryName(dlg.FileName);
+                string dest = System.IO.Path.Combine(ClipPlayer.DataDir ?? "", "mpv");
+                if (string.IsNullOrEmpty(ClipPlayer.DataDir) || string.IsNullOrEmpty(srcDir))
+                {
+                    return;
+                }
+                if (string.Equals(System.IO.Path.GetFullPath(srcDir).TrimEnd('\\'), System.IO.Path.GetFullPath(dest).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+                {
+                    return; // ya está en la carpeta de datos
+                }
+                long total = 0;
+                foreach (string f in System.IO.Directory.GetFiles(srcDir, "*", System.IO.SearchOption.AllDirectories))
+                {
+                    total += new System.IO.FileInfo(f).Length;
+                }
+                if (total > 600L * 1024 * 1024)
+                {
+                    MessageBox.Show(Loc.T("La carpeta de mpv es demasiado grande para copiarla. Elige la carpeta que solo contiene mpv."));
+                    return;
+                }
+                CopyDirectory(srcDir, dest);
+                ConsoleOverlaySettings st = DataContext as ConsoleOverlaySettings;
+                if (st != null)
+                {
+                    st.MpvPath = "";
+                }
+                MessageBox.Show(Loc.T("mpv copiado. Ya no se borrará al actualizar la extensión."));
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(Loc.T("No se pudo copiar mpv: {0}", ex.Message));
+            }
+        }
+
+        private static void CopyDirectory(string src, string dest)
+        {
+            System.IO.Directory.CreateDirectory(dest);
+            foreach (string f in System.IO.Directory.GetFiles(src))
+            {
+                System.IO.File.Copy(f, System.IO.Path.Combine(dest, System.IO.Path.GetFileName(f)), true);
+            }
+            foreach (string d in System.IO.Directory.GetDirectories(src))
+            {
+                CopyDirectory(d, System.IO.Path.Combine(dest, System.IO.Path.GetFileName(d)));
+            }
+        }
+
+        private void BrowseYtDlp_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                Microsoft.Win32.OpenFileDialog dlg = new Microsoft.Win32.OpenFileDialog
+                {
+                    Title = "yt-dlp.exe",
+                    Filter = "yt-dlp.exe|yt-dlp*.exe|*.exe|*.exe",
+                    CheckFileExists = true
+                };
+                ConsoleOverlaySettings st = DataContext as ConsoleOverlaySettings;
+                if (st != null && !string.IsNullOrWhiteSpace(st.YtDlpPath))
+                {
+                    try
+                    {
+                        string cur = st.YtDlpPath.Trim().Trim('"');
+                        dlg.InitialDirectory = System.IO.Directory.Exists(cur) ? cur : System.IO.Path.GetDirectoryName(cur);
+                    }
+                    catch
+                    {
+                    }
+                }
+                if (dlg.ShowDialog() == true && st != null)
+                {
+                    st.YtDlpPath = dlg.FileName; // el estado «encontrado / no encontrado» se actualiza al momento
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private void BrowseMpv_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                Microsoft.Win32.OpenFileDialog dlg = new Microsoft.Win32.OpenFileDialog
+                {
+                    Title = "mpv.exe",
+                    Filter = "mpv.exe|mpv.exe|*.exe|*.exe",
+                    CheckFileExists = true
+                };
+                ConsoleOverlaySettings st = DataContext as ConsoleOverlaySettings;
+                if (st != null && !string.IsNullOrWhiteSpace(st.MpvPath))
+                {
+                    try
+                    {
+                        dlg.InitialDirectory = System.IO.Path.GetDirectoryName(st.MpvPath.Trim().Trim('"'));
+                    }
+                    catch
+                    {
+                    }
+                }
+                if (dlg.ShowDialog() == true && st != null)
+                {
+                    st.MpvPath = dlg.FileName;
+                }
+            }
+            catch
+            {
+            }
+        }
 
         // Los textos sin estilo propio salían con el color por defecto (oscuro) sobre el fondo del tema: se toman
         // el color y la fuente del estilo de texto del tema de Playnite para que se lean como los demás complementos.

@@ -129,6 +129,11 @@ namespace ConsoleOverlay
 
         // Busca archivos de captura creados desde "since" (profundidad limitada). Se usa justo
         // después de pedir una captura para saber en qué carpeta la guarda el programa.
+        public static bool IsVideoFile(string path)
+        {
+            return VideoExt.Contains(Path.GetExtension(path ?? "").ToLowerInvariant());
+        }
+
         public static string FindNewCapture(IEnumerable<string> roots, DateTime since)
         {
             string best = null;
@@ -204,7 +209,94 @@ namespace ConsoleOverlay
         }
 
         // names: nombre del juego y variantes (parte antes de ":", carpeta de instalación, ejecutable...).
-        public static List<CaptureItem> Scan(IEnumerable<string> names, IEnumerable<string> roots, int max, IEnumerable<string> directFolders)
+        // Carpetas donde los programas de captura mezclan varios juegos: «unknown» (AMD, cuando no reconoce el juego), «Playnite»
+        // o «Desktop» (capturas hechas con el menú o el escritorio delante). No son de ningún juego: sus archivos se reparten por hora.
+        private static readonly HashSet<string> SharedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "unknown", "playnite", "desktop", "escritorio" };
+        // Carpetas de trabajo de los programas de captura: nunca se enseñan.
+        private static readonly HashSet<string> JunkNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "replay_cache", "thumb_cache" };
+
+        public static bool IsJunkPath(string path)
+        {
+            try
+            {
+                return (path ?? "").Split('\\', '/').Any(seg => JunkNames.Contains(seg));
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        // ¿Algún tramo de la ruta se llama como el juego? (Si no, la carpeta es compartida: no se puede dar entera al juego.)
+        public static bool IsGameFolder(string path, IEnumerable<string> names)
+        {
+            HashSet<string> keys = new HashSet<string>();
+            List<string> rawNames = new List<string>();
+            foreach (string n in names)
+            {
+                string k = Norm(n);
+                if (k.Length >= 4)
+                {
+                    keys.Add(k);
+                    rawNames.Add(n.Trim());
+                }
+            }
+            try
+            {
+                return (path ?? "").Split('\\', '/').Any(seg => FolderMatches(seg, keys, rawNames));
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        // Carpetas compartidas que hay dentro de las raíces (hasta dos niveles: «Radeon ReLive\Playnite», «Captures\unknown»).
+        public static List<string> SharedFolders(IEnumerable<string> roots)
+        {
+            List<string> res = new List<string>();
+            foreach (string r in roots)
+            {
+                try
+                {
+                    string root = Path.GetFullPath(r.Trim().Trim('"'));
+                    if (!Directory.Exists(root))
+                    {
+                        continue;
+                    }
+                    foreach (string d1 in Directory.GetDirectories(root))
+                    {
+                        if (SharedNames.Contains(Path.GetFileName(d1)))
+                        {
+                            res.Add(d1);
+                            continue;
+                        }
+                        try
+                        {
+                            foreach (string d2 in Directory.GetDirectories(d1))
+                            {
+                                if (SharedNames.Contains(Path.GetFileName(d2)))
+                                {
+                                    res.Add(d2);
+                                }
+                            }
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+            return res.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        }
+
+        // sharedFolders + sessions: de las carpetas compartidas solo entran los archivos guardados mientras el juego estaba abierto
+        // (cada sesión es un par inicio-fin, en hora local).
+        public static List<CaptureItem> Scan(IEnumerable<string> names, IEnumerable<string> roots, int max, IEnumerable<string> directFolders,
+                                             IEnumerable<string> sharedFolders = null, List<DateTime[]> sessions = null)
         {
             List<CaptureItem> result = new List<CaptureItem>();
             HashSet<string> keys = new HashSet<string>();
@@ -272,7 +364,22 @@ namespace ConsoleOverlay
                 }
             }
 
-            return result.OrderByDescending(i => i.Time).Take(max).ToList();
+            // 4) Carpetas compartidas: solo lo guardado durante una sesión de este juego.
+            if (sharedFolders != null && sessions != null && sessions.Count > 0)
+            {
+                foreach (string d in sharedFolders)
+                {
+                    if (string.IsNullOrEmpty(d) || !Directory.Exists(d))
+                    {
+                        continue;
+                    }
+                    List<CaptureItem> tmp = new List<CaptureItem>();
+                    AddFiles(d, SearchOption.AllDirectories, null, tmp, seenFiles);
+                    result.AddRange(tmp.Where(i => sessions.Any(se => se != null && se.Length == 2 && i.Time >= se[0] && i.Time <= se[1])));
+                }
+            }
+
+            return result.Where(i => !IsJunkPath(i.Path)).OrderByDescending(i => i.Time).Take(max).ToList();
         }
 
         // Diagnóstico para el log: subcarpetas (nombres) de cada raíz.

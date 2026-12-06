@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using Playnite.SDK;
 
 namespace ConsoleOverlay
 {
@@ -144,7 +145,55 @@ namespace ConsoleOverlay
             {
                 return v;
             }
+            LogMissing(es);
             return es;
+        }
+
+        // Con el «Modo diagnóstico» activo, deja en el log (una sola vez por texto) cada texto que se muestra
+        // sin traducir en el idioma elegido: así un extensions.log basta para encontrar las claves que faltan.
+        private static readonly ILogger logger = LogManager.GetLogger();
+        private static readonly HashSet<string> missingLogged = new HashSet<string>();
+        private static readonly HashSet<string> notTranslated = new HashSet<string>
+        {
+            "Ctrl", "Alt", "Shift", "Win", "Auto", "Xbox", "PlayStation", "Nintendo", "anticheat"
+        };
+
+        private static void LogMissing(string es)
+        {
+            try
+            {
+                if (!Diag.Enabled || Current == "es" || string.IsNullOrWhiteSpace(es) || notTranslated.Contains(es))
+                {
+                    return;
+                }
+                // Solo textos con al menos una palabra de 3 letras (se ignoran cifras, símbolos y nombres de teclas sueltos).
+                bool word = false;
+                int run = 0;
+                foreach (char c in es)
+                {
+                    run = char.IsLetter(c) ? run + 1 : 0;
+                    if (run >= 3)
+                    {
+                        word = true;
+                        break;
+                    }
+                }
+                if (!word)
+                {
+                    return;
+                }
+                lock (missingLogged)
+                {
+                    if (!missingLogged.Add(es))
+                    {
+                        return;
+                    }
+                }
+                logger.Info("Falta traducción [" + Current + "]: «" + (es.Length > 120 ? es.Substring(0, 120) + "…" : es).Replace("\n", "\\n") + "»");
+            }
+            catch
+            {
+            }
         }
 
         public static string T(string es, params object[] args)

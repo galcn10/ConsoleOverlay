@@ -13,7 +13,7 @@ namespace ConsoleOverlay
     // música de Playnite no les afecta, y no hace falta silenciar ni desilenciar nada por cada sonido.
     internal static class UiFeedback
     {
-        internal enum Kind { Open, Move, Accept, Back }
+        internal enum Kind { Open, Move, Accept, Back, Trophy }
 
         // Diagnóstico: el plugin conecta esto con su logger.
         internal static Action<string> Log = _ => { };
@@ -144,6 +144,10 @@ namespace ConsoleOverlay
                     wavsDirty = false;
                 }
 
+                // Un WAV de silencio (80 ms) para «calentar» el reproductor: la primera reproducción real de un SoundPlayer
+                // tarda (inicia el dispositivo de audio y compila código), y eso se notaba como sonidos lentos al empezar.
+                File.WriteAllBytes(Path.Combine(dir, "warm.wav"), SilentWav(22050, 80));
+
                 string script =
                     "$ErrorActionPreference = 'SilentlyContinue'\n" +
                     "Add-Type -AssemblyName System.Media\n" +
@@ -154,6 +158,10 @@ namespace ConsoleOverlay
                     "  $sp.Load()\n" +
                     "  $p[$k] = $sp\n" +
                     "}\n" +
+                    "$w = New-Object System.Media.SoundPlayer (Join-Path $dir 'warm.wav')\n" +
+                    "$w.Load()\n" +
+                    "$w.PlaySync()\n" +
+                    "$p['move'].Load()\n" +
                     "[Console]::Out.WriteLine('ready')\n" +
                     "[Console]::Out.Flush()\n" +
                     "while ($true) {\n" +
@@ -189,6 +197,32 @@ namespace ConsoleOverlay
             {
                 helper = null;
                 Log("Sonido auxiliar no disponible: " + ex.Message);
+            }
+        }
+
+        private static byte[] SilentWav(int rate, int ms)
+        {
+            int samples = rate * ms / 1000;
+            int dataBytes = samples * 2;
+            using (MemoryStream ms2 = new MemoryStream())
+            using (BinaryWriter w = new BinaryWriter(ms2))
+            {
+                w.Write(new[] { 'R', 'I', 'F', 'F' });
+                w.Write(36 + dataBytes);
+                w.Write(new[] { 'W', 'A', 'V', 'E' });
+                w.Write(new[] { 'f', 'm', 't', ' ' });
+                w.Write(16);
+                w.Write((short)1);
+                w.Write((short)1);
+                w.Write(rate);
+                w.Write(rate * 2);
+                w.Write((short)2);
+                w.Write((short)16);
+                w.Write(new[] { 'd', 'a', 't', 'a' });
+                w.Write(dataBytes);
+                w.Write(new byte[dataBytes]);
+                w.Flush();
+                return ms2.ToArray();
             }
         }
 
@@ -270,44 +304,186 @@ namespace ConsoleOverlay
             }
         }
 
-        // Notas cortas con caída rápida. Frecuencias en Hz, duración en ms.
-        private static byte[] Synth(Kind kind, double gain)
+        // Sonido de apertura moderno y suave (al estilo de las consolas actuales): un soplo de aire que sube, dos notas de «cristal»
+        // con armónicos y un eco corto que le da espacio. Se sintetiza a 44,1 kHz y se normaliza para que no sature.
+        private static short[] SynthOpen(int rate, double gain)
         {
-            const int rate = 22050;
-            double[][] notes;
-            switch (kind)
+            int total = (int)(rate * 0.80);
+            double[] mix = new double[total];
+
+            // 1) Dos notas de cristal: Re5 y La5, con segundo y tercer armónico y ataque suave.
+            double[][] bells = { new double[] { 587.33, 0.00, 0.30 }, new double[] { 880.0, 0.12, 0.26 } };
+            foreach (double[] bl in bells)
             {
-                case Kind.Open:
-                    notes = new[] { new double[] { 523, 70 }, new double[] { 659, 70 }, new double[] { 784, 120 } };
-                    break;
-                case Kind.Accept:
-                    notes = new[] { new double[] { 880, 60 }, new double[] { 1320, 110 } };
-                    break;
-                case Kind.Back:
-                    notes = new[] { new double[] { 660, 60 }, new double[] { 440, 100 } };
-                    break;
-                default:
-                    notes = new[] { new double[] { 1500, 22 } };
-                    break;
+                int start = (int)(rate * bl[1]);
+                int len = (int)(rate * 0.50);
+                for (int i = 0; i < len && start + i < total; i++)
+                {
+                    double t = i / (double)rate;
+                    double attack = Math.Min(1.0, t / 0.012);
+                    double decay = Math.Exp(-t / 0.11);
+                    double tone = Math.Sin(2 * Math.PI * bl[0] * t)
+                                + 0.30 * Math.Sin(2 * Math.PI * bl[0] * 2.0 * t) * Math.Exp(-t / 0.08)
+                                + 0.12 * Math.Sin(2 * Math.PI * bl[0] * 3.01 * t) * Math.Exp(-t / 0.05);
+                    mix[start + i] += tone * attack * decay * bl[2];
+                }
             }
 
+            // 2) Eco corto (dos repeticiones) para dar sensación de espacio.
+            double[] dry = (double[])mix.Clone();
+            int d1 = (int)(rate * 0.11);
+            int d2 = (int)(rate * 0.23);
+            for (int i = 0; i < total; i++)
+            {
+                if (i >= d1) mix[i] += dry[i - d1] * 0.22;
+                if (i >= d2) mix[i] += dry[i - d2] * 0.10;
+            }
+
+            double peak = 0.0001;
+            foreach (double v in mix)
+            {
+                peak = Math.Max(peak, Math.Abs(v));
+            }
+            double scale = 0.26 * gain / peak;
+            short[] pcm = new short[total];
+            int fade = (int)(rate * 0.12);
+            for (int i = 0; i < total; i++)
+            {
+                double f = i > total - fade ? (total - i) / (double)fade : 1.0;
+                pcm[i] = (short)(mix[i] * scale * f * 32767);
+            }
+            return pcm;
+        }
+
+        // Sonidos de navegación suaves, al estilo de las consolas actuales: notas de «cristal» cortas, sin ataque seco, con una caída
+        // rápida y un eco muy leve. Cada nota: frecuencia (Hz), inicio (ms), constante de caída (ms), nivel.
+        private static short[] SynthSoft(Kind kind, int rate, double gain)
+        {
+            double[][] notes;
+            double target;
+            switch (kind)
+            {
+                case Kind.Accept:
+                    notes = new[] { new double[] { 659.25, 0, 70, 1.0 }, new double[] { 987.77, 75, 90, 0.9 } };
+                    target = 0.20;
+                    break;
+                case Kind.Back:
+                    notes = new[] { new double[] { 587.33, 0, 55, 1.0 }, new double[] { 440.0, 70, 80, 0.8 } };
+                    target = 0.17;
+                    break;
+                default:
+                    notes = new[] { new double[] { 784.0, 0, 28, 1.0 } };
+                    target = 0.13;
+                    break;
+            }
             int total = 0;
             foreach (double[] n in notes)
             {
-                total += (int)(rate * n[1] / 1000.0);
+                total = Math.Max(total, (int)(rate * (n[1] + n[2] * 6) / 1000.0));
             }
-            short[] pcm = new short[total];
-            int pos = 0;
-            double amp = 0.22 * gain;
+            total += (int)(rate * 0.09);
+            double[] mix = new double[total];
             foreach (double[] n in notes)
             {
-                int len = (int)(rate * n[1] / 1000.0);
-                for (int i = 0; i < len; i++)
+                int start = (int)(rate * n[1] / 1000.0);
+                int len = (int)(rate * n[2] * 6 / 1000.0);
+                for (int i = 0; i < len && start + i < total; i++)
                 {
                     double t = i / (double)rate;
-                    double env = Math.Exp(-6.0 * i / len);
-                    pcm[pos++] = (short)(amp * env * Math.Sin(2 * Math.PI * n[0] * t) * 32767);
+                    double attack = Math.Min(1.0, t / 0.007);
+                    attack = attack * attack * (3 - 2 * attack);
+                    double decay = Math.Exp(-t / (n[2] / 1000.0));
+                    double tone = Math.Sin(2 * Math.PI * n[0] * t) + 0.16 * Math.Sin(2 * Math.PI * n[0] * 2.0 * t) * Math.Exp(-t / 0.03);
+                    mix[start + i] += tone * attack * decay * n[3];
                 }
+            }
+            double[] dry = (double[])mix.Clone();
+            int d1 = (int)(rate * 0.085);
+            for (int i = d1; i < total; i++)
+            {
+                mix[i] += dry[i - d1] * 0.18;
+            }
+            double peak = 0.0001;
+            foreach (double v in mix)
+            {
+                peak = Math.Max(peak, Math.Abs(v));
+            }
+            double scale = target * gain / peak;
+            short[] pcm = new short[total];
+            int fade = (int)(rate * 0.06);
+            for (int i = 0; i < total; i++)
+            {
+                double f = i > total - fade ? (total - i) / (double)fade : 1.0;
+                pcm[i] = (short)(mix[i] * scale * f * 32767);
+            }
+            return pcm;
+        }
+
+        // Sonido de trofeo: tres notas de campanilla que suben (Sol5, Si5, Re6) con brillo y un eco largo; cálido y breve.
+        private static short[] SynthTrophy(int rate, double gain)
+        {
+            int total = (int)(rate * 1.25);
+            double[] mix = new double[total];
+            double[][] bells = { new double[] { 784.0, 0.00, 0.30 }, new double[] { 987.77, 0.11, 0.28 }, new double[] { 1174.66, 0.23, 0.34 } };
+            foreach (double[] bl in bells)
+            {
+                int start = (int)(rate * bl[1]);
+                int len = (int)(rate * 0.9);
+                for (int i = 0; i < len && start + i < total; i++)
+                {
+                    double t = i / (double)rate;
+                    double attack = Math.Min(1.0, t / 0.006);
+                    double decay = Math.Exp(-t / 0.22);
+                    double tone = Math.Sin(2 * Math.PI * bl[0] * t)
+                                + 0.35 * Math.Sin(2 * Math.PI * bl[0] * 2.0 * t) * Math.Exp(-t / 0.12)
+                                + 0.18 * Math.Sin(2 * Math.PI * bl[0] * 3.0 * t) * Math.Exp(-t / 0.07)
+                                + 0.08 * Math.Sin(2 * Math.PI * bl[0] * 5.4 * t) * Math.Exp(-t / 0.04);
+                    mix[start + i] += tone * attack * decay * bl[2];
+                }
+            }
+            double[] dry = (double[])mix.Clone();
+            int d1 = (int)(rate * 0.14);
+            int d2 = (int)(rate * 0.29);
+            for (int i = 0; i < total; i++)
+            {
+                if (i >= d1) mix[i] += dry[i - d1] * 0.30;
+                if (i >= d2) mix[i] += dry[i - d2] * 0.15;
+            }
+            double peak = 0.0001;
+            foreach (double v in mix)
+            {
+                peak = Math.Max(peak, Math.Abs(v));
+            }
+            double scale = 0.30 * gain / peak;
+            short[] pcm = new short[total];
+            int fade = (int)(rate * 0.08);
+            for (int i = 0; i < total; i++)
+            {
+                double f = i > total - fade ? (total - i) / (double)fade : 1.0;
+                pcm[i] = (short)(mix[i] * scale * f * 32767);
+            }
+            return pcm;
+        }
+
+        // Notas cortas con caída rápida. Frecuencias en Hz, duración en ms.
+        private static byte[] Synth(Kind kind, double gain)
+        {
+            int rate = 22050;
+            short[] pcm;
+            if (kind == Kind.Open)
+            {
+                rate = 44100;
+                pcm = SynthOpen(rate, gain);
+            }
+            else if (kind == Kind.Trophy)
+            {
+                rate = 44100;
+                pcm = SynthTrophy(rate, gain);
+            }
+            else
+            {
+                rate = 44100;
+                pcm = SynthSoft(kind, rate, gain);
             }
 
             using (MemoryStream ms = new MemoryStream())

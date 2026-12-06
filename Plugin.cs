@@ -14,6 +14,7 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Playnite.SDK;
+using Playnite.SDK.Data;
 using Playnite.SDK.Events;
 using Playnite.SDK.Models;
 using Playnite.SDK.Plugins;
@@ -90,12 +91,224 @@ namespace ConsoleOverlay
         private List<int> pausedPids = new List<int>();
         private IntPtr gameHwnd = IntPtr.Zero;
         private List<MenuRecent> pendingRecents;
+        private string pendingDownload;   // texto de la píldora de descargas del menú principal
         private string switchTargetId;
         private volatile bool switching;
         private volatile bool leavingToGame;
+        private volatile bool switcherWatch;
+        private int browsePong = 1;
+
+        // «Ir a Playnite» deja el juego suspendido. Si el usuario lanza el juego desde Playnite, este se queda esperando a la
+        // ventana del juego (que no puede responder) y se congela. Si Playnite no responde 1,5 s mientras se navega, se reanuda
+        // el juego: eso lo desbloquea y se vuelve al juego como si se hubiera elegido «Volver al juego».
+        private void WatchBrowsingHang()
+        {
+            Task.Run(() =>
+            {
+                try
+                {
+                    Stopwatch clock = Stopwatch.StartNew();
+                    long sentAt = 0;
+                    Interlocked.Exchange(ref browsePong, 1);
+                    while (browsing)
+                    {
+                        Thread.Sleep(250);
+                        if (Volatile.Read(ref browsePong) == 1)
+                        {
+                            Interlocked.Exchange(ref browsePong, 0);
+                            sentAt = clock.ElapsedMilliseconds;
+                            PlayniteApi.MainView.UIDispatcher.BeginInvoke(new Action(() =>
+                            {
+                                try
+                                {
+                                    // De paso se anota qué juego está resaltado en Playnite (ver OnBrowseAccept).
+                                    IEnumerable<Game> sel = PlayniteApi.MainView.SelectedGames;
+                                    Game sg = sel != null ? sel.FirstOrDefault() : null;
+                                    browseSelectedId = sg != null ? sg.Id.ToString() : null;
+                                }
+                                catch
+                                {
+                                    browseSelectedId = null;
+                                }
+                                Interlocked.Exchange(ref browsePong, 1);
+                            }));
+                            continue;
+                        }
+                        if (clock.ElapsedMilliseconds - sentAt < 1500)
+                        {
+                            continue;
+                        }
+                        List<int> pids;
+                        lock (gate)
+                        {
+                            pids = new List<int>(pausedPids);
+                        }
+                        if (!browsing || pids.Count == 0)
+                        {
+                            return;
+                        }
+                        logger.Warn("Playnite no responde desde hace 1,5 s con el juego pausado: se reanuda el juego para desbloquearlo.");
+                        Resume(pids);
+                        ReturnToGame();
+                        return;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    logger.Warn(ex, "Error vigilando a Playnite mientras se navega");
+                }
+            });
+        }
+
+        // Juego resaltado en Playnite mientras se navega (lo refresca el vigilante cada 0,25 s).
+        private volatile string browseSelectedId;
+        private int browseAcceptBusy;
+
+        // «Ir a Playnite» con el juego pausado: si se pulsa A con el juego en marcha resaltado (Resume), Playnite intentaría traerlo al frente
+        // y se quedaría bloqueado esperando a un proceso suspendido. Se reanuda el juego en ese mismo instante, antes de que Playnite lo toque.
+        // Si Playnite lo lleva al frente, se cierra el modo «navegando»; si no (A hizo otra cosa), se vuelve a pausar.
+        private void OnBrowseAccept()
+        {
+            Game cg;
+            List<int> pids;
+            lock (gate)
+            {
+                cg = currentGame;
+                pids = new List<int>(pausedPids);
+            }
+            string sel = browseSelectedId;
+            if (cg == null || pids.Count == 0 || sel == null || sel != cg.Id.ToString())
+            {
+                return;
+            }
+            if (Interlocked.Exchange(ref browseAcceptBusy, 1) == 1)
+            {
+                return;
+            }
+            Task.Run(() =>
+            {
+                try
+                {
+                    Stopwatch sw = Stopwatch.StartNew();
+                    // Se espera a que se suelte A: si el juego se reanuda con A aún pulsada, la lee como una pulsación suya.
+                    WaitPadReleased(500);
+                    PauseTracker.Resume(pids);
+                    logger.Info("Ir a Playnite: A sobre el juego en marcha; se reanuda al instante para que Playnite no se bloquee.");
+                    bool front = false;
+                    while (sw.ElapsedMilliseconds < 1500 && browsing)
+                    {
+                        Thread.Sleep(100);
+                        int fg = ProcessGuard.GetForegroundPid();
+                        if (fg > 0 && pids.Contains(fg))
+                        {
+                            front = true;
+                            break;
+                        }
+                    }
+                    if (!browsing)
+                    {
+                        return; // otro camino (vigilante, menú) ya cerró el modo «navegando»
+                    }
+                    if (front)
+                    {
+                        logger.Info("Ir a Playnite: el juego pasó al frente a los " + sw.ElapsedMilliseconds + " ms.");
+                        ReturnToGame();
+                        return;
+                    }
+                    foreach (int p in pids.Where(IsAlive).ToList())
+                    {
+                        string reason;
+                        PauseTracker.Suspend(p, out reason);
+                    }
+                    logger.Info("Ir a Playnite: el juego no pasó al frente; se vuelve a pausar.");
+                }
+                catch (Exception ex)
+                {
+                    logger.Warn(ex, "Error al reanudar el juego desde Playnite");
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref browseAcceptBusy, 0);
+                }
+            });
+        }
+
+        // Alt+Tab con el menú abierto: el juego está suspendido y no puede procesar la X del conmutador de tareas. Se reanuda
+        // mientras el conmutador esté delante y, al cerrarse, se decide: juego al frente = volver al juego; menú u otra
+        // aplicación = se vuelve a pausar; juego cerrado = no se hace nada (lo gestiona el fin de partida).
+        private void OnTaskSwitcherShown()
+        {
+            if (switcherWatch || switching || leavingToGame)
+            {
+                return;
+            }
+            List<int> pids;
+            lock (gate)
+            {
+                pids = new List<int>(pausedPids);
+            }
+            if (pids.Count == 0)
+            {
+                return;
+            }
+            switcherWatch = true;
+            Task.Run(() =>
+            {
+                try
+                {
+                    logger.Info("Conmutador de tareas abierto con el juego pausado: se reanuda para poder cerrarlo desde ahí.");
+                    PauseTracker.Resume(pids);
+                    Stopwatch sw = Stopwatch.StartNew();
+                    while (sw.ElapsedMilliseconds < 120000 && NativeMethods.IsTaskSwitcher(NativeMethods.GetForegroundWindow()))
+                    {
+                        Thread.Sleep(150);
+                    }
+                    Thread.Sleep(350); // el foco tarda un momento en asentarse al cerrar el conmutador
+                    List<int> alive = pids.Where(IsAlive).ToList();
+                    if (alive.Count == 0)
+                    {
+                        logger.Info("Conmutador de tareas: el juego se cerró desde ahí.");
+                        return;
+                    }
+                    MenuWindow m = activeMenu;
+                    int fg = ProcessGuard.GetForegroundPid();
+                    if (m != null && fg > 0 && alive.Contains(fg))
+                    {
+                        logger.Info("Conmutador de tareas: se eligió el juego; se vuelve a él.");
+                        Action toGame = m.LeftToGame;
+                        if (toGame != null)
+                        {
+                            toGame();
+                        }
+                        return;
+                    }
+                    if (m == null)
+                    {
+                        return; // el menú ya se cerró por otra vía y el juego sigue su flujo normal
+                    }
+                    foreach (int p in alive)
+                    {
+                        string reason;
+                        PauseTracker.Suspend(p, out reason);
+                    }
+                    logger.Info("Conmutador de tareas cerrado sin elegir el juego: se vuelve a pausar.");
+                }
+                catch (Exception ex)
+                {
+                    logger.Warn(ex, "Error al gestionar el conmutador de tareas");
+                }
+                finally
+                {
+                    switcherWatch = false;
+                }
+            });
+        }
         private volatile bool endFromChord;   // el juego se está cerrando con Start + LB mientras el menú estaba abierto
+        private volatile bool extWaitCover;    // la ventana externa es la propia a pantalla completa: se espera a que tape la pantalla
+        private volatile Process extKillProc;  // proceso de la ventana propia del navegador: se cierra del todo al volver
         private volatile bool extPlayerActive; // un clip se está viendo en el reproductor externo (el menú está oculto)
         private IntPtr extPlayerHwnd = IntPtr.Zero;
+        private volatile bool extPlayerKeepOpen; // la ventana externa es el navegador: al volver al menú se deja abierta, no se cierra
         private int lastClosedOn = -1;
         private MenuAction rememberedMain = MenuAction.Back; // última fila usada del menú principal (opción «Recordar la última posición»)
         private readonly ManualResetEventSlim stoppedSignal = new ManualResetEventSlim(false);
@@ -138,6 +351,14 @@ namespace ConsoleOverlay
             UiFeedback.DataDir = GetPluginUserDataPath();
             ApplyFeedback();
             LoadLocale();
+            ClipPlayer.DataDir = GetPluginUserDataPath();
+            MenuWindow.AchShotResolver = FindAchShot;
+            MenuWindow.GuideBrowserAction = GuideOpenBrowser;
+            MenuWindow.GuideVideoSearch = GuideFindVideos;
+            MenuWindow.GuideDataDir = GetPluginUserDataPath();
+            MenuWindow.GuideAiAction = GuideAskAi;
+            GuideHelp.DataDir = GetPluginUserDataPath();
+            ClipPlayer.UserPath = settings.MpvPath;
             Properties = new GenericPluginProperties
             {
                 HasSettings = true
@@ -180,6 +401,57 @@ namespace ConsoleOverlay
         // Eventos de Playnite
         // ------------------------------------------------------------------
 
+        // Aviso de versión nueva con descarga directa (ajuste «Avisar de versiones nuevas»). Toda la lógica está en
+        // UpdateNotifier, una clase independiente que se comparte tal cual con Console Update Center.
+        private UpdateNotifier updateNotifier;
+
+        private void StartUpdateCheck()
+        {
+            try
+            {
+                if (updateNotifier != null)
+                {
+                    return;
+                }
+                updateNotifier = new UpdateNotifier(new UpdateNotifier.Options
+                {
+                    AddonId = "ConsoleOverlay_galcn10",
+                    DisplayName = "Console Overlay",
+                    Installed = GetType().Assembly.GetName().Version,
+                    ManifestUrl = UpdateChecker.ManifestUrl,
+                    ReleasesUrl = UpdateChecker.ReleasesUrl,
+                    DataDir = GetPluginUserDataPath(),
+                    Enabled = () => settings.CheckForUpdates,
+                    // Nunca dentro de un juego ni con el menú del overlay (o el panel de Descargas) abierto.
+                    Busy = () =>
+                    {
+                        lock (gate)
+                        {
+                            if (currentGame != null)
+                            {
+                                return true;
+                            }
+                        }
+                        return activeMenu != null || browsing || CucPanelOpen();
+                    },
+                    CheckEveryStart = () => Diag.Enabled,
+                    T = (es, args) => Loc.T(es, args),
+                    Log = text => logger.Info(text),
+                    Accent = () => Color.FromRgb(0x4C, 0x7D, 0xFF),
+                    Font = () =>
+                    {
+                        string info;
+                        return Palette.ChosenFont(settings.MenuFont, out info) ?? Palette.ThemeFont(out info);
+                    }
+                });
+                updateNotifier.Start();
+            }
+            catch (Exception ex)
+            {
+                logger.Warn(ex, "No se pudo iniciar el aviso de versión");
+            }
+        }
+
         public override void OnApplicationStarted(OnApplicationStartedEventArgs args)
         {
             try
@@ -196,6 +468,9 @@ namespace ConsoleOverlay
                     MusicWatcher.Instance.Start(settings.MusicPlayer);
                 }
                 watchdog = new System.Threading.Timer(_ => WatchdogTick(), null, 5000, 5000);
+                StartUpdateCheck();
+                HookAwEvents();
+                ApplyAwSettings();
 
                 if (PlayniteApi.ApplicationInfo.Mode == ApplicationMode.Desktop &&
                     Process.GetProcessesByName("Playnite.FullscreenApp").Length > 0)
@@ -268,6 +543,10 @@ namespace ConsoleOverlay
                 AppDomain.CurrentDomain.UnhandledException -= OnUnhandled;
                 TaskScheduler.UnobservedTaskException -= OnUnobserved;
                 UiFeedback.Shutdown();
+                if (updateNotifier != null)
+                {
+                    updateNotifier.Stop();
+                }
                 ClipPlayer.ShutdownAll();
                 SuppressPlayniteGuideFocus(false);
                 if (watchdog != null)
@@ -321,7 +600,15 @@ namespace ConsoleOverlay
         {
             try
             {
-                if (!settings.AutoRemoveAdmin || args.Game == null)
+                AskSwitchGame(args);
+            }
+            catch (Exception ex)
+            {
+                logger.Warn(ex, "No se pudo preguntar por el cambio de juego");
+            }
+            try
+            {
+                if (!settings.AutoRemoveAdmin || args.Game == null || args.CancelStartup)
                 {
                     return;
                 }
@@ -342,10 +629,146 @@ namespace ConsoleOverlay
             }
         }
 
+        // Se abre otro juego desde Playnite con uno ya en marcha (pausado tras «Ir a Playnite»): como en las consolas, se pregunta
+        // si se cierra el anterior. Con «Sí» se cierra y se abre el nuevo; con «No» no se abre nada y el anterior sigue como estaba.
+        private void AskSwitchGame(OnGameStartingEventArgs args)
+        {
+            if (!settings.AskSwitchGame || args.Game == null)
+            {
+                return;
+            }
+            Game old;
+            lock (gate)
+            {
+                old = currentGame;
+            }
+            if (old == null || old.Id == args.Game.Id || FindGamePids().Count == 0)
+            {
+                return;
+            }
+            logger.Info("Se va a abrir \"" + args.Game.Name + "\" con \"" + old.Name + "\" todavía abierto: se pregunta.");
+            MessageBoxResult r = PlayniteApi.Dialogs.ShowMessage(
+                Loc.T("«{0}» sigue abierto. ¿Cerrarlo y abrir «{1}»?", old.Name, args.Game.Name),
+                Loc.T("Cambiar de juego"), MessageBoxButton.YesNo);
+            if (r != MessageBoxResult.Yes)
+            {
+                args.CancelStartup = true;
+                logger.Info("Cambio de juego cancelado por el usuario; \"" + old.Name + "\" sigue abierto.");
+                return;
+            }
+            logger.Info("Se cierra \"" + old.Name + "\" para abrir \"" + args.Game.Name + "\".");
+            EndGameCore();
+            endedByMenu = false;
+            lock (gate)
+            {
+                pausedPids.Clear();
+            }
+            mutedPids = new List<int>();
+            DeleteRecovery();
+        }
+
+        // ---- Sesiones de juego (inicio y fin), para repartir por hora las capturas de las carpetas compartidas ----
+        private readonly object sessionLock = new object();
+        private readonly Dictionary<Guid, DateTime> sessionStarts = new Dictionary<Guid, DateTime>();
+
+        private string SessionsFile()
+        {
+            return Path.Combine(GetPluginUserDataPath(), "sessions.txt");
+        }
+
+        private void SessionBegin(Game g)
+        {
+            if (g == null)
+            {
+                return;
+            }
+            lock (sessionLock)
+            {
+                sessionStarts[g.Id] = DateTime.UtcNow;
+            }
+        }
+
+        private void SessionEnd(Game g)
+        {
+            if (g == null)
+            {
+                return;
+            }
+            try
+            {
+                lock (sessionLock)
+                {
+                    DateTime start;
+                    if (!sessionStarts.TryGetValue(g.Id, out start))
+                    {
+                        return;
+                    }
+                    sessionStarts.Remove(g.Id);
+                    File.AppendAllText(SessionsFile(), g.Id + "|" + start.Ticks + "|" + DateTime.UtcNow.Ticks + "\r\n");
+                }
+            }
+            catch (Exception ex)
+            {
+                logger.Warn(ex, "No se pudo guardar la sesión de juego");
+            }
+        }
+
+        // Sesiones conocidas de un juego, en hora local (con un margen: la captura puede escribirse un poco después de cerrar).
+        private List<DateTime[]> SessionsOf(Guid id)
+        {
+            List<DateTime[]> res = new List<DateTime[]>();
+            try
+            {
+                lock (sessionLock)
+                {
+                    string prefix = id + "|";
+                    if (File.Exists(SessionsFile()))
+                    {
+                        foreach (string line in File.ReadAllLines(SessionsFile()))
+                        {
+                            if (!line.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                            {
+                                continue;
+                            }
+                            string[] p = line.Split('|');
+                            long a, b;
+                            if (p.Length >= 3 && long.TryParse(p[1], out a) && long.TryParse(p[2], out b))
+                            {
+                                res.Add(new[] { new DateTime(a, DateTimeKind.Utc).ToLocalTime().AddSeconds(-5), new DateTime(b, DateTimeKind.Utc).ToLocalTime().AddMinutes(2) });
+                            }
+                        }
+                    }
+                    DateTime start;
+                    if (sessionStarts.TryGetValue(id, out start))
+                    {
+                        res.Add(new[] { start.ToLocalTime().AddSeconds(-5), DateTime.Now.AddMinutes(2) });
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return res;
+        }
+
         public override void OnGameStarted(OnGameStartedEventArgs args)
         {
             gameStartedAt = DateTime.UtcNow;
+            SessionBegin(args.Game);
             browsing = false;
+            Game startedGame = args.Game;
+            Task.Run(() =>
+            {
+                // Los logros de AW Next se piden con el juego ya en marcha (AW Next lo reconoce por su .exe) y antes de abrir el menú.
+                try
+                {
+                    Thread.Sleep(5000);
+                    RequestAwInBackground(startedGame, true);
+                }
+                catch
+                {
+                }
+            });
             rememberedMain = MenuAction.Back;
             Task.Run(() =>
             {
@@ -378,6 +801,7 @@ namespace ConsoleOverlay
                 pausedPids.Clear();
             }
             foregroundPid = 0;
+            recordingActive = false;
             noFocus = false;
             notPaused = false;
             mutedPids = new List<int>();
@@ -426,8 +850,20 @@ namespace ConsoleOverlay
 
         public override void OnGameStopped(OnGameStoppedEventArgs args)
         {
+            SessionEnd(args.Game);
             try
             {
+                Game curGame;
+                lock (gate)
+                {
+                    curGame = currentGame;
+                }
+                if (curGame != null && args.Game != null && curGame.Id != args.Game.Id)
+                {
+                    // Terminó un juego anterior (cerrado al cambiar de juego) cuando el nuevo ya está en marcha: no se toca el estado del actual.
+                    logger.Info("Juego detenido: " + args.Game.Name + " (no era el actual, \"" + curGame.Name + "\" sigue en marcha).");
+                    return;
+                }
                 SuppressPlayniteGuideFocus(false);
                 List<int> pids;
                 lock (gate)
@@ -454,6 +890,7 @@ namespace ConsoleOverlay
                     pausedPids.Clear();
                 }
                 foregroundPid = 0;
+                recordingActive = false;
                 browsing = false;
                 PauseTracker.ResumeAll();
                 DeleteRecovery();
@@ -473,6 +910,7 @@ namespace ConsoleOverlay
                 // Si Playnite sigue minimizado u oculto (p. ej. tras cerrar un juego de administrador), se trae de vuelta.
                 EnsurePlayniteVisible(true);
                 logger.Info("Juego detenido: " + args.Game.Name);
+                AdoptOtherRunningGame(args.Game);
             }
             catch (Exception ex)
             {
@@ -481,6 +919,34 @@ namespace ConsoleOverlay
             finally
             {
                 stoppedSignal.Set();
+            }
+        }
+
+        // Si al cerrar un juego queda otro abierto (se inició un segundo desde «Ir a Playnite»), el overlay pasa a ese juego.
+        private void AdoptOtherRunningGame(Game stopped)
+        {
+            try
+            {
+                Game other = PlayniteApi.Database.Games.FirstOrDefault(g => g.IsRunning && (stopped == null || g.Id != stopped.Id));
+                if (other == null)
+                {
+                    return;
+                }
+                lock (gate)
+                {
+                    currentGame = other;
+                    startedPid = 0;
+                    gameStartUtc = DateTime.UtcNow;
+                    menuOpen = false;
+                    pausedPids.Clear();
+                }
+                SuppressPlayniteGuideFocus(true);
+                StartGuardian();
+                logger.Info("Sigue abierto otro juego; el overlay pasa a: " + other.Name);
+            }
+            catch (Exception ex)
+            {
+                logger.Warn(ex, "No se pudo pasar al otro juego abierto");
             }
         }
 
@@ -514,6 +980,13 @@ namespace ConsoleOverlay
                 string name = args.Button.ToString();
                 bool pressed = args.State == ControllerInputState.Pressed;
 
+                // Tarjeta de «versión nueva» abierta: el mando es suyo.
+                UpdateNotifier un = updateNotifier;
+                if (un != null && un.HandleButton(name, pressed))
+                {
+                    return;
+                }
+
                 if (CucPanelOpen())
                 {
                     // Con el panel de Console Update Center abierto el mando es suyo: el overlay lo ignora por completo.
@@ -543,9 +1016,19 @@ namespace ConsoleOverlay
                     return;
                 }
 
+                if (browsing && pressed && name == "A")
+                {
+                    OnBrowseAccept();
+                }
+
                 if ((name == "Back" || name == "Start") && settings.UseChordButton && hwndSource != null)
                 {
                     OnChord(name == "Back", pressed);
+                }
+
+                if (name == "Back" || PadChordToken(name) != null)
+                {
+                    OnPadChords(name, pressed);
                 }
 
                 if (settings.UseCloseChord && (name == "Start" || name == "LeftShoulder"))
@@ -561,6 +1044,40 @@ namespace ConsoleOverlay
                 // Con Start pulsado, LB forma parte del atajo de cierre: no debe cambiar de pista. Con el reproductor externo delante,
                 // el mando no mueve el menú oculto.
                 bool partOfCloseChord = settings.UseCloseChord && name == "LeftShoulder" && closeStartDown;
+                // Start pulsado y soltado solo (sin otro botón en medio, para no chocar con los atajos Start+LB o Select+Start):
+                // con el menú principal abierto, abre Descargas.
+                if (name == "Start")
+                {
+                    if (pressed)
+                    {
+                        startTapDown = true;
+                        startTapAt = DateTime.UtcNow;
+                    }
+                    else if (startTapDown)
+                    {
+                        startTapDown = false;
+                        if (w != null && !extPlayerActive && (DateTime.UtcNow - startTapAt).TotalMilliseconds < 700)
+                        {
+                            w.Dispatcher.BeginInvoke(new Action(() => w.HandleButton("StartTap")));
+                        }
+                    }
+                }
+                else if (pressed)
+                {
+                    startTapDown = false;
+                }
+                // Con el navegador de la ayuda delante, el mando hace de ratón (puntero, clic, desplazar, atrás/adelante).
+                if (extPlayerActive && PadMouse.Active && name != "B" && name != "Y" && PadMouse.Button(name, pressed))
+                {
+                    return;
+                }
+                // Con el reproductor o el navegador externo delante, B vuelve al menú (como Guía).
+                if (w != null && pressed && extPlayerActive && (name == "B" || (name == "Y" && extPlayerKeepOpen)))
+                {
+                    logger.Info("Mando: " + name + " con la ventana externa abierta, se vuelve al menú.");
+                    ReturnFromExternal(name == "Y");
+                    return;
+                }
                 if (w != null && pressed && !extPlayerActive && !partOfCloseChord)
                 {
                     w.Dispatcher.BeginInvoke(new Action(() => w.HandleButton(name)));
@@ -571,10 +1088,166 @@ namespace ConsoleOverlay
             }
         }
 
+        // Select + botón mantenidos 0,7 s (opcional, se elige en Ajustes): lanza el atajo de «Guardar clip», «Grabar vídeo» o «Capturar
+        // pantalla» sin abrir el menú ni pausar el juego. Así la Game Bar conserva la grabación de lo que acaba de pasar (con el menú,
+        // el juego se pausa y la grabación empieza de cero al volver) y no hay que esperar a volver al juego.
+        private const int PadHoldMs = 700;
+        private readonly object padLock = new object();
+        private bool padBackDown;
+        private readonly HashSet<string> padTokensDown = new HashSet<string>();
+        private readonly HashSet<string> padFired = new HashSet<string>();
+        private readonly Dictionary<string, System.Threading.Timer> padTimers = new Dictionary<string, System.Threading.Timer>();
+
+        // Botón del mando que puede formar combinación con Select (null si no).
+        private static string PadChordToken(string name)
+        {
+            switch (name)
+            {
+                case "RightShoulder": return "rb";
+                case "LeftShoulder": return "lb";
+                case "X": return "x";
+                case "Y": return "y";
+                default: return null;
+            }
+        }
+
+        // Acciones configuradas: combinación -> acción (si dos acciones usan la misma, vale la primera: clip, grabar, captura).
+        private List<KeyValuePair<string, string>> PadChordActions()
+        {
+            List<KeyValuePair<string, string>> res = new List<KeyValuePair<string, string>>();
+            string[][] cfg =
+            {
+                new[] { "clip", settings.ClipChord },
+                new[] { "record", settings.RecordChord },
+                new[] { "shot", settings.ScreenshotChord }
+            };
+            HashSet<string> used = new HashSet<string>();
+            foreach (string[] c in cfg)
+            {
+                if (!string.IsNullOrEmpty(c[1]) && used.Add(c[1]))
+                {
+                    res.Add(new KeyValuePair<string, string>(c[1], c[0]));
+                }
+            }
+            return res;
+        }
+
+        private void OnPadChords(string name, bool pressed)
+        {
+            List<KeyValuePair<string, string>> actions = PadChordActions();
+            lock (padLock)
+            {
+                if (name == "Back")
+                {
+                    padBackDown = pressed;
+                }
+                else
+                {
+                    string t = PadChordToken(name);
+                    if (t != null)
+                    {
+                        if (pressed) padTokensDown.Add(t); else padTokensDown.Remove(t);
+                    }
+                }
+                foreach (KeyValuePair<string, string> a in actions)
+                {
+                    string token = a.Key, act = a.Value;
+                    bool both = padBackDown && padTokensDown.Contains(token);
+                    System.Threading.Timer tm;
+                    padTimers.TryGetValue(act, out tm);
+                    if (both && !padFired.Contains(act) && tm == null)
+                    {
+                        string actCopy = act;
+                        padTimers[act] = new System.Threading.Timer(_ => PadChordHeld(actCopy), null, PadHoldMs, Timeout.Infinite);
+                    }
+                    else if (!both)
+                    {
+                        if (tm != null)
+                        {
+                            tm.Dispose();
+                            padTimers.Remove(act);
+                        }
+                        if (!padBackDown && !padTokensDown.Contains(token))
+                        {
+                            padFired.Remove(act);
+                        }
+                    }
+                }
+            }
+        }
+
+        private void PadChordHeld(string act)
+        {
+            string token = null;
+            foreach (KeyValuePair<string, string> a in PadChordActions())
+            {
+                if (a.Value == act)
+                {
+                    token = a.Key;
+                }
+            }
+            lock (padLock)
+            {
+                if (token == null || !(padBackDown && padTokensDown.Contains(token)) || padFired.Contains(act))
+                {
+                    return;
+                }
+                padFired.Add(act);
+                System.Threading.Timer tm;
+                if (padTimers.TryGetValue(act, out tm))
+                {
+                    tm.Dispose();
+                    padTimers.Remove(act);
+                }
+            }
+            try
+            {
+                Game cg;
+                bool inGame;
+                lock (gate)
+                {
+                    cg = currentGame;
+                    inGame = currentGame != null && !menuOpen;
+                }
+                string keys = act == "clip" ? settings.ClipKeys : (act == "record" ? settings.RecordKeys : settings.ScreenshotKeys);
+                if (!inGame || activeMenu != null || browsing || !KeyChord.IsValid(keys))
+                {
+                    return;
+                }
+                Diag.Enabled = settings.Diagnostics;
+                logger.Info("Mando: Select + " + token.ToUpperInvariant() + " mantenidos; atajo de " + act + " sin abrir el menú.");
+                UiFeedback.Pulse(120, 0.6);
+                DateTime since = DateTime.Now.AddSeconds(-1);
+                bool ok = KeyChord.Send(keys);
+                logger.Info("Atajo (" + keys + ") enviado: " + ok + ". Primer plano: " +
+                            NativeMethods.Describe(NativeMethods.GetForegroundWindow()));
+                if (act == "clip")
+                {
+                    WatchNewClip(since);
+                }
+                else if (act == "shot")
+                {
+                    LearnCaptureFolder(cg, since);
+                }
+                else if (act == "record" && ok)
+                {
+                    OnRecordShortcutSent();
+                }
+            }
+            catch (Exception ex)
+            {
+                logger.Warn(ex, "No se pudo lanzar la captura con la combinación de mando");
+            }
+        }
+
         // Start + LB mantenidos 1,5 s: cierra el juego, con el menú cerrado o abierto (el atajo mantenido tiene prioridad).
         private const int CloseHoldMs = 1500;
         private readonly object closeLock = new object();
         private bool closeStartDown;
+        private bool startTapDown;
+        private DateTime startTapAt;
+        private bool pendingDownloadsKey;
+        private MenuAction? downloadsReturnRow;   // fila del cursor cuando Descargas se abrió con Start   // la pantalla principal que se va a abrir admite Start = Descargas
         private bool closeLbDown;
         private System.Threading.Timer closeTimer;
 
@@ -709,14 +1382,26 @@ namespace ConsoleOverlay
             FireGuide(false);
         }
 
+        // Algunos mandos (o programas como GameHQ que reenvían el botón) generan varias pulsaciones de Guide en menos de medio segundo:
+        // la 2.ª cerraba el menú nada más abrirlo y la 3.ª lo volvía a abrir, en bucle. Tras una pulsación atendida se ignoran las que
+        // lleguen en los 700 ms siguientes (el menú tarda más que eso en abrirse, así que no se pierde nada útil).
+        private int lastGuideFireTick = Environment.TickCount - 100000;
+        private bool guideIgnoredDown;
+
         private void OnGuide(bool pressed)
         {
             if (pressed)
             {
                 lock (guideLock)
                 {
-                    if (guideDown)
+                    if (guideDown || guideIgnoredDown)
                     {
+                        return;
+                    }
+                    if (unchecked(Environment.TickCount - lastGuideFireTick) < 700)
+                    {
+                        guideIgnoredDown = true;
+                        logger.Info("Botón Guide: pulsación repetida a los " + unchecked(Environment.TickCount - lastGuideFireTick) + " ms; se ignora.");
                         return;
                     }
                     guideDown = true;
@@ -737,6 +1422,11 @@ namespace ConsoleOverlay
             bool fire;
             lock (guideLock)
             {
+                if (guideIgnoredDown)
+                {
+                    guideIgnoredDown = false;
+                    return;
+                }
                 guideDown = false;
                 fire = !guideFired;
                 guideFired = true;
@@ -841,6 +1531,7 @@ namespace ConsoleOverlay
 
         private void FireGuide(bool longPress)
         {
+            lastGuideFireTick = Environment.TickCount;
             logger.Info("Botón PS / Guide: " + (longPress ? "pulsación larga" : "pulsación corta"));
             MenuWindow w = activeMenu;
             if (w != null)
@@ -1020,6 +1711,207 @@ namespace ConsoleOverlay
         // así, entre pantallas, se sigue viendo el juego y no un fondo oscuro ni Playnite. Sin imagen válida el telón es oscuro.
         private void ShowCurtain(IntPtr freeze)
         {
+            ShowCurtain(freeze, null);
+        }
+
+        // El telón se crea con el juego delante. Si el juego va en pantalla completa exclusiva a otra resolución (p. ej. 1080p en una
+        // tele 4K), al abrir el menú la pantalla vuelve a la del escritorio y el telón se quedaba con el tamaño antiguo: tapaba solo
+        // una esquina y por el resto se veía Playnite. Aquí se reajusta al tamaño actual de la pantalla. Llamar desde el hilo de la UI.
+        private void FitCurtain(Window w)
+        {
+            try
+            {
+                IntPtr h = curtainHwnd;
+                NativeMethods.RECT cr;
+                if (h == IntPtr.Zero || !NativeMethods.GetWindowRect(h, out cr))
+                {
+                    return;
+                }
+                // Medidas nativas y leídas ahora: las de WPF (SystemParameters) pueden seguir con la resolución anterior.
+                int sw = NativeMethods.ScreenWidth(), sh = NativeMethods.ScreenHeight();
+                int cw = cr.Right - cr.Left, ch = cr.Bottom - cr.Top;
+                if (sw <= 0 || sh <= 0 || (cr.Left == 0 && cr.Top == 0 && cw == sw && ch == sh))
+                {
+                    return;
+                }
+                logger.Info("Telón: reajustado de " + cw + "x" + ch + " (" + cr.Left + "," + cr.Top + ") a " + sw + "x" + sh);
+                NativeMethods.SetWindowPos(h, IntPtr.Zero, 0, 0, sw, sh, 0x0004 | 0x0010); // SWP_NOZORDER | SWP_NOACTIVATE
+                if (curtainThumb != IntPtr.Zero)
+                {
+                    curtainThumbW = sw;
+                    curtainThumbH = sh;
+                }
+            }
+            catch (Exception ex)
+            {
+                logger.Info("Telón: no se pudo reajustar (" + ex.Message + ")");
+            }
+        }
+
+        // Pone en el telón una imagen fija (la del menú) encima de la del juego, o la quita para volver a ver el juego.
+        private void CurtainCover(ImageSource cover)
+        {
+            try
+            {
+                PlayniteApi.MainView.UIDispatcher.Invoke(() =>
+                {
+                    Window w = curtain;
+                    if (w == null)
+                    {
+                        return;
+                    }
+                    FitCurtain(w);
+                    // Si el telón ya muestra esa misma imagen no se vuelve a montar (evita un repintado innecesario).
+                    if (cover == null || !ReferenceEquals(cover, curtainCoverSrc) || !(w.Content is Grid))
+                    {
+                        w.Content = cover != null ? CurtainContent(cover) : null;
+                        if (cover == null)
+                        {
+                            curtainCoverSrc = null;
+                        }
+                    }
+                    if (curtainThumb != IntPtr.Zero && curtainThumbW > 0)
+                    {
+                        // La miniatura DWM se pinta por encima del contenido de la ventana: con la imagen fija del menú pasa a
+                        // ocupar solo el hueco de la miniatura del juego (que la imagen fija no recoge); sin ella, toda la pantalla.
+                        PlaceCurtainThumb(cover != null);
+                    }
+                    Dispatcher.CurrentDispatcher.Invoke(DispatcherPriority.Render, new Action(() => { }));
+                });
+            }
+            catch (Exception ex)
+            {
+                logger.Warn(ex, "No se pudo cambiar la imagen del telón");
+            }
+        }
+
+        private int curtainThumbW, curtainThumbH;
+        private Image curtainBlurImg;
+        private ImageSource curtainCoverSrc;
+        private System.Windows.Shapes.Rectangle curtainDim;
+
+        // Imagen fija del menú para el telón, con una copia difuminada y un velo oscuro encima (ocultos) para cuando
+        // Descargas se abre por encima: el menú se ve congelado y desenfocado detrás del panel, como en una consola.
+        private UIElement CurtainContent(ImageSource cover)
+        {
+            Grid g = new Grid();
+            curtainCoverSrc = cover;
+            g.Children.Add(new Image { Source = cover, Stretch = Stretch.Fill });
+            curtainBlurImg = new Image
+            {
+                Source = cover,
+                Stretch = Stretch.Fill,
+                Opacity = 0,
+                Effect = new System.Windows.Media.Effects.BlurEffect { Radius = 28, KernelType = System.Windows.Media.Effects.KernelType.Gaussian }
+            };
+            g.Children.Add(curtainBlurImg);
+            curtainDim = new System.Windows.Shapes.Rectangle { Fill = new SolidColorBrush(Color.FromArgb(255, 0, 0, 0)), Opacity = 0 };
+            g.Children.Add(curtainDim);
+            return g;
+        }
+
+        // Difumina (o devuelve a nítida) la imagen fija del menú en el telón, con una transición corta. Espera a que termine.
+        private void CurtainBlur(bool on)
+        {
+            try
+            {
+                bool any = false;
+                PlayniteApi.MainView.UIDispatcher.Invoke(() =>
+                {
+                    Image b = curtainBlurImg;
+                    System.Windows.Shapes.Rectangle d = curtainDim;
+                    Grid g = curtain != null ? curtain.Content as Grid : null;
+                    if (g == null || b == null || d == null || !g.Children.Contains(b))
+                    {
+                        return;
+                    }
+                    any = true;
+                    TimeSpan t = TimeSpan.FromMilliseconds(UiFeedback.Animations ? 200 : 1);
+                    b.BeginAnimation(UIElement.OpacityProperty, new System.Windows.Media.Animation.DoubleAnimation(on ? 1 : 0, t));
+                    d.BeginAnimation(UIElement.OpacityProperty, new System.Windows.Media.Animation.DoubleAnimation(on ? 0.25 : 0, t));
+                });
+                if (any && UiFeedback.Animations)
+                {
+                    Thread.Sleep(210);
+                }
+            }
+            catch (Exception ex)
+            {
+                logger.Warn(ex, "No se pudo difuminar el telón");
+            }
+        }
+
+        // Ventana del panel de Descargas (Console Update Center): la ventana visible más grande de Playnite que no es
+        // la principal, el telón ni el menú.
+        private IntPtr FindCucPanelWindow()
+        {
+            IntPtr main = IntPtr.Zero;
+            try
+            {
+                PlayniteApi.MainView.UIDispatcher.Invoke(() =>
+                {
+                    if (Application.Current != null && Application.Current.MainWindow != null)
+                    {
+                        main = new WindowInteropHelper(Application.Current.MainWindow).Handle;
+                    }
+                });
+            }
+            catch
+            {
+            }
+            uint own = (uint)Process.GetCurrentProcess().Id;
+            IntPtr best = IntPtr.Zero;
+            long bestArea = 0;
+            IntPtr cur = curtainHwnd;
+            NativeMethods.EnumWindows((h, l) =>
+            {
+                try
+                {
+                    uint pid;
+                    NativeMethods.GetWindowThreadProcessId(h, out pid);
+                    if (pid != own || h == main || h == cur || !NativeMethods.IsWindowVisible(h))
+                    {
+                        return true;
+                    }
+                    NativeMethods.RECT r;
+                    if (NativeMethods.GetWindowRect(h, out r))
+                    {
+                        long area = (long)(r.Right - r.Left) * (r.Bottom - r.Top);
+                        if (area > bestArea)
+                        {
+                            bestArea = area;
+                            best = h;
+                        }
+                    }
+                }
+                catch
+                {
+                }
+                return true;
+            }, IntPtr.Zero);
+            return bestArea > 200 * 200 ? best : IntPtr.Zero;
+        }
+        private int[] curtainPip;   // hueco de la miniatura del juego en la imagen fija del menú (x, y, ancho, alto) o null
+
+        private void PlaceCurtainThumb(bool covered)
+        {
+            int[] r = curtainPip;
+            if (!covered)
+            {
+                DwmThumb.Place(curtainThumb, 0, 0, curtainThumbW, curtainThumbH, true);
+            }
+            else if (r != null)
+            {
+                DwmThumb.Place(curtainThumb, r[0], r[1], r[0] + r[2], r[1] + r[3], true);
+            }
+            else
+            {
+                DwmThumb.Place(curtainThumb, 0, 0, curtainThumbW, curtainThumbH, false);
+            }
+        }
+
+        private void ShowCurtain(IntPtr freeze, ImageSource cover)
+        {
             try
             {
                 PlayniteApi.MainView.UIDispatcher.Invoke(() =>
@@ -1043,6 +1935,10 @@ namespace ConsoleOverlay
                         Width = SystemParameters.PrimaryScreenWidth,
                         Height = SystemParameters.PrimaryScreenHeight
                     };
+                    if (cover != null)
+                    {
+                        w.Content = CurtainContent(cover);
+                    }
                     w.Show();
                     curtain = w;
                     curtainHwnd = new WindowInteropHelper(w).Handle;
@@ -1061,8 +1957,10 @@ namespace ConsoleOverlay
                                 // Solo si el juego ocupa la pantalla (si va en ventana, el telón oscuro es lo correcto).
                                 if (cw > 0 && ch > 0 && Math.Abs(ar - car) < 0.05 && sw >= cw * 0.8)
                                 {
-                                    DwmThumb.Place(th, 0, 0, cw, ch, true);
                                     curtainThumb = th;
+                                    curtainThumbW = cw;
+                                    curtainThumbH = ch;
+                                    PlaceCurtainThumb(cover != null);
                                 }
                                 else
                                 {
@@ -1128,6 +2026,7 @@ namespace ConsoleOverlay
                     curtainHwnd = IntPtr.Zero;
                     DwmThumb.Unregister(curtainThumb);
                     curtainThumb = IntPtr.Zero;
+                    curtainThumbW = curtainThumbH = 0;
                     w.Close();
                 });
             }
@@ -1234,6 +2133,151 @@ namespace ConsoleOverlay
         private void ApplyFeedback()
         {
             UiFeedback.Apply(settings.AnimationsEnabled, settings.SoundsEnabled, settings.SoundVolume, settings.VibrationEnabled);
+            MenuLook.Apply(settings);
+            MenuWindow.GuideVideoOn = settings.GuideVideo;
+            MenuWindow.GuideAiOn = settings.GuideAi;
+            GuideHelp.UserYtDlp = settings.YtDlpPath;
+        }
+
+        // ---------- Ayuda de logros pendientes (guía en vídeo, navegador, IA) ----------
+
+        private string GuideGameName()
+        {
+            Game g = currentGame;
+            return g != null ? (g.Name ?? "") : "";
+        }
+
+        // Abre la búsqueda de una guía del logro. Por defecto, en una ventana propia de Edge o Chrome a pantalla completa (modo
+        // aplicación, con un perfil aparte: sin las pestañas ni la sesión del usuario) que B cierra del todo. Con «Navegador del PC»
+        // se usa el navegador del usuario. En ambos casos el mando hace de ratón mientras la ventana está delante (PadMouse).
+        private bool GuideOpenBrowser(AchievementItem a)
+        {
+            // En el idioma del menú («guía logro» en español); en inglés si no hay palabras para ese idioma.
+            string words = GuideHelp.LocalGuideWord() ?? "achievement guide";
+            // El nombre del logro, entre comillas: se busca esa frase exacta.
+            string q = Uri.EscapeDataString((GuideGameName() + " \"" + (a.Name ?? "").Replace("\"", "").Trim() + "\" " + words).Trim());
+            string region = GuideHelp.SearchRegion();
+            string url = "https://duckduckgo.com/?q=" + q + (region != null ? "&kl=" + region : "");
+            if (settings.GuideBrowser != "system")
+            {
+                string exe = FindAppBrowser();
+                if (exe != null)
+                {
+                    bool ok = false;
+                    PlayniteApi.MainView.UIDispatcher.Invoke(() =>
+                    {
+                        string profile = Path.Combine(GetPluginUserDataPath(), "guide-browser");
+                        ProcessStartInfo psi = new ProcessStartInfo(exe)
+                        {
+                            // Modo aplicación a pantalla completa. (El modo quiosco dejaba la página en blanco con Edge.)
+                            Arguments = "\"--app=" + url + "\" --start-fullscreen \"--user-data-dir=" + profile + "\"" +
+                                        " --no-first-run --no-default-browser-check --disable-background-mode --disable-session-crashed-bubble" +
+                                        // Edge y Chrome dejan de pintar una ventana tapada por otra (aquí, el menú, que se queda delante hasta
+                                        // que el navegador ocupa la pantalla) y no vuelven a pintar hasta recibir una pulsación: se veía en gris.
+                                        " --disable-features=CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows --disable-renderer-backgrounding",
+                            UseShellExecute = false
+                        };
+                        ok = OpenExternalStart(psi, false, 15000, true, true);
+                    });
+                    if (ok)
+                    {
+                        logger.Info("Ayuda del logro: búsqueda en ventana propia (" + Path.GetFileName(exe) + ").");
+                        return true;
+                    }
+                }
+                else
+                {
+                    logger.Info("Ayuda del logro: no se encontró Edge ni Chrome; se usa el navegador del PC.");
+                }
+            }
+            return GuideOpenSystemBrowser(url);
+        }
+
+        // Edge (viene con Windows), Chrome o Brave: los tres aceptan el modo aplicación. Null si no hay ninguno.
+        private static string FindAppBrowser()
+        {
+            try
+            {
+                string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+                string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+                string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                string[] tries =
+                {
+                    Path.Combine(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
+                    Path.Combine(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
+                    Path.Combine(pf, "Google", "Chrome", "Application", "chrome.exe"),
+                    Path.Combine(pf86, "Google", "Chrome", "Application", "chrome.exe"),
+                    Path.Combine(local, "Google", "Chrome", "Application", "chrome.exe"),
+                    Path.Combine(pf, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+                    Path.Combine(local, "BraveSoftware", "Brave-Browser", "Application", "brave.exe")
+                };
+                foreach (string t in tries)
+                {
+                    if (!string.IsNullOrEmpty(t) && File.Exists(t))
+                    {
+                        return t;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return null;
+        }
+
+        private bool GuideOpenSystemBrowser(string url)
+        {
+            bool ok = false;
+            PlayniteApi.MainView.UIDispatcher.Invoke(() =>
+            {
+                string exe = (settings.GuideBrowserPath ?? "").Trim().Trim('"');
+                ProcessStartInfo psi = !string.IsNullOrEmpty(exe) && File.Exists(exe)
+                    ? new ProcessStartInfo(exe) { Arguments = "\"" + url + "\"", UseShellExecute = false }
+                    : new ProcessStartInfo(url) { UseShellExecute = true };
+                ok = OpenExternalStart(psi, true, 15000, true, false);
+            });
+            return ok;
+        }
+
+        private string GuideAskAi(AchievementItem a)
+        {
+            return GuideHelp.AskAi(settings.AiUrl, GuideGameName(), a.Name, a.Description);
+        }
+
+        // Busca las mejores guías en vídeo con yt-dlp (tarda unos segundos; se llama fuera del hilo de la interfaz). El menú las
+        // reproduce dentro de sí mismo con mpv incrustado (GuideVideo.cs): no se abre ninguna ventana aparte.
+        private GuideHelp.VideoSearch GuideFindVideos(AchievementItem a)
+        {
+            GuideHelp.VideoSearch r = new GuideHelp.VideoSearch();
+            try
+            {
+                string mpv = ClipPlayer.Find(settings.MpvPath);
+                string yt = GuideHelp.FindYtDlp(mpv);
+                if (mpv == null || yt == null)
+                {
+                    logger.Info("Guía en vídeo: falta " + (mpv == null ? "mpv" : "yt-dlp") + ".");
+                    r.Error = Loc.T("Falta mpv o yt-dlp. Mira los ajustes de Logros.");
+                    return r;
+                }
+                r.YtDlp = yt;
+                Stopwatch sw = Stopwatch.StartNew();
+                r.Hits = GuideHelp.SearchVideos(yt, GuideGameName(), a.Name, a.Description, a.Api) ?? new List<GuideHelp.VideoHit>();
+                if (r.Hits.Count == 0)
+                {
+                    logger.Info("Guía en vídeo para «" + a.Name + "»: sin resultados del juego (" + sw.ElapsedMilliseconds + " ms).");
+                    r.Error = Loc.T("No se encontró ninguna guía en vídeo.");
+                }
+                else
+                {
+                    logger.Info("Guía en vídeo para «" + a.Name + "» (" + sw.ElapsedMilliseconds + " ms): " + string.Join(" | ", r.Hits.Select(h => h.Score + " " + h.Title)));
+                }
+            }
+            catch (Exception ex)
+            {
+                logger.Warn(ex, "Guía en vídeo");
+                r.Error = Loc.T("No se pudo buscar la guía.");
+            }
+            return r;
         }
 
         public void ApplySettings()
@@ -1241,6 +2285,9 @@ namespace ConsoleOverlay
             try
             {
                 LoadLocale();
+                ClipPlayer.UserPath = settings.MpvPath;
+                HookAwEvents();
+                ApplyAwSettings();
                 ApplyFeedback();
                 PlayniteApi.MainView.UIDispatcher.Invoke(() => RegisterHotkeys());
             }
@@ -1301,6 +2348,59 @@ namespace ConsoleOverlay
             }
         }
 
+        // Vuelve del reproductor o del navegador externo al menú. El reproductor se cierra; el navegador se deja abierto (podría
+        // tener otras pestañas), pero el menú vuelve a ponerse delante.
+        private void ReturnFromExternal(bool closeTab = false)
+        {
+            // Primero el menú delante (ya estaba justo detrás de la ventana externa): al cerrarla, lo que queda a la vista es el menú,
+            // sin pasar por Playnite ni por la imagen del juego. El telón no se sube: está detrás del menú.
+            IntPtr ph = extPlayerHwnd;
+            bool keep = extPlayerKeepOpen;
+            if (ph != IntPtr.Zero && keep && closeTab)
+            {
+                // Navegador del PC: Y cierra la pestaña de la búsqueda (Ctrl+W). Se manda mientras el navegador tiene el foco.
+                try
+                {
+                    KeyChord.Send("Ctrl+W");
+                    Thread.Sleep(150);
+                }
+                catch
+                {
+                }
+            }
+            MenuWindow back = activeMenu;
+            if (back != null)
+            {
+                try
+                {
+                    PlayniteApi.MainView.UIDispatcher.Invoke(() => back.ShowAfterExternal());
+                }
+                catch
+                {
+                }
+            }
+            if (ph != IntPtr.Zero && keep)
+            {
+                // Navegador del PC: la ventana se minimiza para que no moleste detrás de Playnite. No se cierra entera: podría
+                // tener otras pestañas.
+                try
+                {
+                    if (NativeMethods.IsWindow(ph))
+                    {
+                        NativeMethods.Minimize(ph);
+                    }
+                }
+                catch
+                {
+                }
+            }
+            extPlayerActive = false;
+            if (ph != IntPtr.Zero && !keep)
+            {
+                NativeMethods.CloseWindow(ph);
+            }
+        }
+
         private void HandleGesture(bool longPress)
         {
             Diag.Enabled = settings.Diagnostics;
@@ -1313,12 +2413,7 @@ namespace ConsoleOverlay
             {
                 // Con un clip en el reproductor externo, Guía vuelve al menú (la galería), no al juego.
                 logger.Info("Guía con el reproductor externo abierto: se cierra y se vuelve al menú.");
-                IntPtr ph = extPlayerHwnd;
-                extPlayerActive = false;
-                if (ph != IntPtr.Zero)
-                {
-                    NativeMethods.CloseWindow(ph);
-                }
+                ReturnFromExternal();
                 return;
             }
             MenuWindow openMenu = activeMenu;
@@ -1503,6 +2598,11 @@ namespace ConsoleOverlay
                 if (page == MenuPage.Main)
                 {
                     lastMain = action;
+                    if (action == MenuAction.Downloads && downloadsReturnRow.HasValue)
+                    {
+                        lastMain = downloadsReturnRow.Value;
+                    }
+                    downloadsReturnRow = null;
                 }
                 switch (action)
                 {
@@ -1544,6 +2644,7 @@ namespace ConsoleOverlay
                         CloseMenuWindow(true);
                         ReturnToGame();
                         SendCaptureKeys(settings.RecordKeys, "grabación");
+                        OnRecordShortcutSent();
                         return;
 
                     case MenuAction.Gallery:
@@ -1564,8 +2665,9 @@ namespace ConsoleOverlay
                         }
                         HideCurtain();
                         browsing = true;
+                        WatchBrowsingHang();
                         logger.Info("Ir a Playnite: antes -> " + DescribePlaynite());
-                        ActivatePlayniteWindow();
+                        ActivatePlayniteWindow(true);
                         logger.Info("Ir a Playnite: tras activar -> " + DescribePlaynite());
                         Task.Run(() =>
                         {
@@ -1606,7 +2708,8 @@ namespace ConsoleOverlay
                                 page = MenuPage.Main;
                                 break;
                             }
-                            if (Confirm(Loc.T("¿Cerrar el juego y abrir {0}? Se perderá el progreso que no esté guardado.", target.Name)))
+                            if (Confirm(Loc.T("¿Cerrar el juego y abrir {0}? Se perderá el progreso que no esté guardado.", target.Name),
+                                        "play", Loc.T("Cambiar de juego"), target.Name, SafeCover(target)))
                             {
                                 SwitchGameCore(target);
                                 return;
@@ -1678,7 +2781,8 @@ namespace ConsoleOverlay
                     case MenuAction.EndGame:
                         if (Confirm(noFocus
                             ? Loc.T("¿Finalizar el juego? Windows puede pedirte permiso de administrador. Se perderá el progreso que no esté guardado.")
-                            : Loc.T("¿Finalizar el juego? Se perderá el progreso que no esté guardado.")))
+                            : Loc.T("¿Finalizar el juego? Se perderá el progreso que no esté guardado."),
+                            "circle-x", Loc.T("Finalizar juego"), GameName()))
                         {
                             EndGameWithSplash();
                             return;
@@ -1687,7 +2791,7 @@ namespace ConsoleOverlay
                         break;
 
                     case MenuAction.Sleep:
-                        if (Confirm(Loc.T("¿Suspender el equipo?")))
+                        if (Confirm(Loc.T("¿Suspender el equipo?"), "moon", Loc.T("Suspender"), null))
                         {
                             DoSleep();
                         }
@@ -1695,7 +2799,8 @@ namespace ConsoleOverlay
                         break;
 
                     case MenuAction.Restart:
-                        if (Confirm(hasGame ? Loc.T("¿Reiniciar el equipo? Se cerrará el juego.") : Loc.T("¿Reiniciar el equipo?")))
+                        if (Confirm(hasGame ? Loc.T("¿Reiniciar el equipo? Se cerrará el juego.") : Loc.T("¿Reiniciar el equipo?"),
+                                    "refresh-cw", Loc.T("Reiniciar"), hasGame ? GameName() : null))
                         {
                             RunPowerCommand(settings.RestartCommand, hasGame, Loc.T("Reiniciando el equipo…"));
                             return;
@@ -1704,7 +2809,8 @@ namespace ConsoleOverlay
                         break;
 
                     case MenuAction.Shutdown:
-                        if (Confirm(hasGame ? Loc.T("¿Apagar el equipo? Se cerrará el juego.") : Loc.T("¿Apagar el equipo?")))
+                        if (Confirm(hasGame ? Loc.T("¿Apagar el equipo? Se cerrará el juego.") : Loc.T("¿Apagar el equipo?"),
+                                    "power", Loc.T("Apagar"), hasGame ? GameName() : null))
                         {
                             RunPowerCommand(settings.ShutdownCommand, hasGame, Loc.T("Apagando el equipo…"));
                             return;
@@ -1799,12 +2905,15 @@ namespace ConsoleOverlay
 
                 stoppedSignal.Reset();
                 CloseMenuWindow(false);
+                // Playnite sigue en silencio durante todo el cambio: si no, la música del tema suena un instante entre un juego y otro.
+                MutePlaynite(true);
                 EndGameCore();
                 // Se espera a que Playnite confirme que el juego anterior terminó, para no mezclar su estado con el del nuevo.
                 if (!stoppedSignal.Wait(8000))
                 {
                     logger.Warn("Cambiar de juego: no llegó el aviso de parada; se continúa igualmente.");
                 }
+                MutePlaynite(true); // el aviso de parada del juego anterior le devuelve el sonido: se vuelve a silenciar
                 Thread.Sleep(300);
 
                 PlayniteApi.MainView.UIDispatcher.Invoke(() => PlayniteApi.StartGame(target.Id));
@@ -1859,6 +2968,7 @@ namespace ConsoleOverlay
                 {
                 }
                 switching = false;
+                MutePlaynite(false, 1500);
             }
         }
 
@@ -2999,8 +4109,24 @@ namespace ConsoleOverlay
                 {
                     desc += " · " + Loc.T("Este juego tiene una actualización pendiente");
                 }
+                // Sin nada en curso ni pendiente, la fila se queda discreta (más baja y atenuada, sin descripción).
+                bool idle = active.Count == 0 && mine == null && (st == null || st.Pending <= 0);
+                if (idle && settings.AlwaysShowDownloads)
+                {
+                    desc = Loc.T("Ver y gestionar las actualizaciones");
+                    right = Loc.T("Sin descargas");
+                    idle = false;
+                }
+                if (idle)
+                {
+                    // Sin nada en curso ni pendiente no hay fila: no ocupa sitio en el menú.
+                    pendingDownload = null;
+                    return;
+                }
                 items.Add(new MenuEntry("download", Loc.T("Descargas")) { Right = right, Desc = desc });
                 map.Add(MenuAction.Downloads);
+                // Píldora informativa arriba a la derecha mientras se descarga algo.
+                pendingDownload = active.Count > 0 ? desc : null;
             }
             catch (Exception ex)
             {
@@ -3017,6 +4143,41 @@ namespace ConsoleOverlay
                 cg = currentGame;
             }
             bool curtainWas = curtain != null;
+            // El telón muestra una imagen fija del menú mientras se abre y se cierra el panel: así en medio no se ve el juego.
+            ImageSource menuShot = null;
+            try
+            {
+                MenuWindow mw = activeMenu;
+                if (mw != null)
+                {
+                    int[] pip = null;
+                    PlayniteApi.MainView.UIDispatcher.Invoke(() =>
+                    {
+                        menuShot = mw.Snapshot();
+                        int px, py, pw, ph;
+                        if (mw.PipScreenRect(out px, out py, out pw, out ph))
+                        {
+                            pip = new[] { px, py, pw, ph };
+                        }
+                    });
+                    curtainPip = pip;
+                }
+            }
+            catch
+            {
+            }
+            if (menuShot != null)
+            {
+                if (curtain == null)
+                {
+                    ShowCurtain(gameHwnd, menuShot);
+                    curtainWas = true;
+                }
+                else
+                {
+                    CurtainCover(menuShot);
+                }
+            }
             using (ManualResetEventSlim closed = new ManualResetEventSlim(false))
             {
                 CloseMenuWindow();
@@ -3040,7 +4201,31 @@ namespace ConsoleOverlay
                     }
                     if (Cuc.IsPanelOpen)
                     {
-                        HideCurtain(); // el telón taparía el panel
+                        // El panel se abre por encima del menú congelado y difuminado (la imagen fija en el telón), como en una
+                        // consola: orden de arriba abajo, panel > telón > Playnite. Si no se encuentra su ventana, se quita el telón.
+                        IntPtr panel = IntPtr.Zero;
+                        if (menuShot != null && curtain != null)
+                        {
+                            for (int i = 0; i < 10 && panel == IntPtr.Zero; i++)
+                            {
+                                panel = FindCucPanelWindow();
+                                if (panel == IntPtr.Zero)
+                                {
+                                    Thread.Sleep(50);
+                                }
+                            }
+                        }
+                        if (panel != IntPtr.Zero)
+                        {
+                            NativeMethods.RaiseTopmostNoActivate(panel);
+                            NativeMethods.PlaceBehindTopmost(curtainHwnd, panel);
+                            logger.Info("Descargas: panel encima del menú congelado (" + NativeMethods.Describe(panel) + ")");
+                            CurtainBlur(true);
+                        }
+                        else
+                        {
+                            HideCurtain(); // el telón taparía el panel
+                        }
                         logger.Info("Descargas: panel de Console Update Center abierto desde el menú.");
                         while (!closed.Wait(400))
                         {
@@ -3072,8 +4257,49 @@ namespace ConsoleOverlay
             }
             if (curtainWas || curtain != null)
             {
-                ShowCurtain(gameHwnd);
+                if (curtain == null)
+                {
+                    ShowCurtain(gameHwnd, menuShot);
+                }
+                else
+                {
+                    RaiseCurtain();
+                    CurtainBlur(false); // el menú congelado vuelve a verse nítido justo antes de reaparecer
+                    CurtainCover(menuShot);
+                }
+                if (menuShot != null)
+                {
+                    // Cuando el menú vuelve a estar a la vista, el telón (detrás) recupera la imagen del juego.
+                    Task.Run(() =>
+                    {
+                        for (int i = 0; i < 60; i++)
+                        {
+                            Thread.Sleep(50);
+                            MenuWindow mw = activeMenu;
+                            bool shown = false;
+                            try
+                            {
+                                if (mw != null)
+                                {
+                                    PlayniteApi.MainView.UIDispatcher.Invoke(() => shown = mw.IsVisible && mw.IsLoaded && mw.IsRevealed);
+                                }
+                            }
+                            catch
+                            {
+                            }
+                            if (shown)
+                            {
+                                Thread.Sleep(400);
+                                break;
+                            }
+                        }
+                        CurtainCover(null);
+                        curtainPip = null;
+                    });
+                }
             }
+            // El menú que vuelve entra sin fundido: debajo ya está su imagen fija y el cambio no se nota.
+            MenuWindow.NextQuiet = menuShot != null;
             // La B (o Guía) que cerró el panel no debe llegar al menú que vuelve a abrirse.
             WaitPadReleased(1500);
             Thread.Sleep(150);
@@ -3093,12 +4319,22 @@ namespace ConsoleOverlay
             }
             if (KeyChord.IsValid(settings.ClipKeys))
             {
-                items.Add(new MenuEntry("video", Loc.T("Guardar clip")) { Desc = Loc.T("Guarda los últimos segundos de juego") });
+                // Solo con el grabador de Xbox Game Bar: reinicia su grabación al perder el foco el juego, así que desde el menú el clip solo recoge
+                // lo posterior al regreso. Otros grabadores (GameHQ, NVIDIA...) mantienen su búfer y conservan la descripción de siempre.
+                bool gameBarClip = string.Equals((settings.ClipKeys ?? "").Replace(" ", ""), "Win+Alt+G", StringComparison.OrdinalIgnoreCase);
+                string clipDesc = !gameBarClip
+                    ? Loc.T("Guarda los últimos segundos de juego")
+                    : (string.IsNullOrEmpty(settings.ClipChord)
+                        ? Loc.T("Solo guarda desde que vuelves al juego")
+                        : Loc.T("Para más segundos, mantén {0} en el juego", "Select + " + settings.ClipChord.ToUpperInvariant()));
+                items.Add(new MenuEntry("video", Loc.T("Guardar clip")) { Desc = clipDesc });
                 map.Add(MenuAction.Clip);
             }
             if (KeyChord.IsValid(settings.RecordKeys))
             {
-                items.Add(new MenuEntry("record", Loc.T("Grabar vídeo")) { Desc = Loc.T("Envía el atajo de tu grabador al juego") });
+                items.Add(recordingActive
+                    ? new MenuEntry("record", Loc.T("Detener grabación")) { Desc = Loc.T("Detiene y guarda la grabación") }
+                    : new MenuEntry("record", Loc.T("Grabar vídeo")) { Desc = Loc.T("Envía el atajo de tu grabador al juego") });
                 map.Add(MenuAction.Record);
             }
             List<CaptureItem> caps = GetCaptures();
@@ -3120,6 +4356,7 @@ namespace ConsoleOverlay
                 items.Add(new MenuEntry("trophy", Loc.T("Logros")) { Right = got + " / " + achs.Count, Desc = Loc.T("Logros del juego actual"), Platinum = achs.Count > 0 && (got == achs.Count || achs.Any(x => x.Unlocked && MenuWindow.TrophyTier(x) >= 3)) });
                 map.Add(MenuAction.Achievements);
             }
+            pendingDownload = null;
             AddCucRows(items, map);
             if (settings.ShowMusic)
             {
@@ -3174,13 +4411,24 @@ namespace ConsoleOverlay
                 map.Add(MenuAction.RemoveAdmin);
             }
             List<MenuRecent> recents = settings.ShowRecents ? GetRecents() : null;
-            string endDesc = recents != null ? Loc.T("Cierra el juego · → cambiar a otro") : null;
+            string endDesc = recents != null ? Loc.T("Cierra el juego · ← cambiar a otro") : null;
             items.Add(noFocus
                 ? new MenuEntry("circle-x", Loc.T("Finalizar juego")) { Danger = true, Right = Loc.T("pide permiso de Windows"), Desc = endDesc }
                 : new MenuEntry("circle-x", Loc.T("Finalizar juego")) { Danger = true, Desc = endDesc });
             map.Add(MenuAction.EndGame);
             items.Add(new MenuEntry("power", Loc.T("Energía")) { Desc = Loc.T("Suspender, reiniciar o apagar el equipo") });
             map.Add(MenuAction.Power);
+
+            // Identificadores y grupos de las filas; después se aplican el orden y la visibilidad elegidos en los ajustes.
+            for (int i = 0; i < items.Count && i < map.Count; i++)
+            {
+                string rid = RowIdOf(map[i]);
+                items[i].Id = rid;
+                MenuRowDef rdef = rid != null ? MenuLook.Def(rid) : null;
+                items[i].Group = rdef != null ? rdef.Group : 1;
+            }
+            ArrangeRows(items, map);
+            int cancelRow = Math.Max(0, map.IndexOf(MenuAction.Back));
 
             string sess = SessionText();
             string head = noFocus
@@ -3199,13 +4447,16 @@ namespace ConsoleOverlay
             start = Math.Max(0, start);
             int idx;
             pendingRecents = recents;
+            pendingDownloadsKey = Cuc.Available;
             try
             {
-                idx = Choose(head, GameName(), items, start, 0, true);
+                idx = Choose(head, GameName(), items, start, cancelRow, true);
             }
             finally
             {
                 pendingRecents = null;
+                pendingDownload = null;
+                pendingDownloadsKey = false;
             }
             // «Recordar la última posición»: se guarda la fila en la que estaba el cursor al cerrar el menú, sea cual sea la vía
             // (aceptar, B, Guía…), no solo la acción elegida.
@@ -3219,12 +4470,96 @@ namespace ConsoleOverlay
                     logger.Info("Menú: posición guardada " + rememberedMain);
                 }
             }
+            if (idx == MenuWindow.DownloadsChoice)
+            {
+                // Descargas con Start: al volver, el cursor sigue en la fila en la que estaba.
+                downloadsReturnRow = closedOn >= 0 && closedOn < map.Count ? (MenuAction?)map[closedOn] : null;
+                return MenuAction.Downloads;
+            }
             if (recents != null && idx >= map.Count && idx - map.Count < recents.Count)
             {
                 switchTargetId = recents[idx - map.Count].Id;
                 return MenuAction.SwitchGame;
             }
             return idx >= 0 && idx < map.Count ? map[idx] : MenuAction.Back;
+        }
+
+        private static string RowIdOf(MenuAction a)
+        {
+            switch (a)
+            {
+                case MenuAction.Back: return "back";
+                case MenuAction.Screenshot: return "screenshot";
+                case MenuAction.Clip: return "clip";
+                case MenuAction.Record: return "record";
+                case MenuAction.Captures:
+                case MenuAction.Gallery: return "captures";
+                case MenuAction.Achievements: return "achievements";
+                case MenuAction.Downloads: return "downloads";
+                case MenuAction.DoneNotice: return "done";
+                case MenuAction.Music:
+                case MenuAction.OpenMusic: return "music";
+                case MenuAction.Browse:
+                case MenuAction.ElevatedHelp: return "browse";
+                case MenuAction.RemoveAdmin: return "removeadmin";
+                case MenuAction.EndGame: return "end";
+                case MenuAction.Power: return "power";
+                default: return null;
+            }
+        }
+
+        // Aplica el orden y las filas ocultas de los ajustes («Volver al juego» y «Energía» nunca se ocultan).
+        private void ArrangeRows(List<MenuEntry> items, List<MenuAction> map)
+        {
+            try
+            {
+                List<string> order = MenuLook.EffectiveOrder(settings.MenuRowOrder);
+                HashSet<string> hidden = new HashSet<string>(settings.MenuRowHidden ?? new List<string>());
+                List<MenuEntry> ni = new List<MenuEntry>();
+                List<MenuAction> nm = new List<MenuAction>();
+                foreach (string id in order)
+                {
+                    MenuRowDef d = MenuLook.Def(id);
+                    if (d != null && d.CanHide && hidden.Contains(id))
+                    {
+                        continue;
+                    }
+                    for (int i = 0; i < items.Count && i < map.Count; i++)
+                    {
+                        if (items[i].Id == id)
+                        {
+                            ni.Add(items[i]);
+                            nm.Add(map[i]);
+                        }
+                    }
+                }
+                // «Actualización completada» es un aviso, no una fila configurable: va justo antes de las filas de información o de sistema.
+                for (int i = 0; i < items.Count && i < map.Count; i++)
+                {
+                    if (items[i].Id == "done")
+                    {
+                        int at = ni.FindIndex(x => x.Group >= 1);
+                        if (at < 0)
+                        {
+                            at = ni.Count;
+                        }
+                        ni.Insert(at, items[i]);
+                        nm.Insert(at, map[i]);
+                    }
+                }
+                if (ni.Count == 0)
+                {
+                    return;
+                }
+                items.Clear();
+                items.AddRange(ni);
+                map.Clear();
+                map.AddRange(nm);
+            }
+            catch (Exception ex)
+            {
+                logger.Warn(ex, "No se pudo aplicar el orden de las filas del menú");
+            }
         }
 
         private MenuAction ShowPowerPage(bool hasGame)
@@ -3262,6 +4597,414 @@ namespace ConsoleOverlay
             }
         }
 
+        private string achSourceLogged = "";
+        private DateTime awAskedAt = DateTime.MinValue;
+        private int awAsking;
+
+        // Una sola configuración del cliente de AW Next, también al cambiar los ajustes.
+        private void ApplyAwSettings()
+        {
+            try
+            {
+                string src = settings.AchievementSource ?? "auto";
+                AwNextClient.Instance.Configure(src == "auto" || src == "awnext", settings.AwPort, settings.AwLogin, GetPluginUserDataPath());
+            }
+            catch (Exception ex)
+            {
+                logger.Warn(ex, "No se pudo configurar la conexión con AW Next");
+            }
+        }
+
+        private bool awEventsHooked;
+
+        private void HookAwEvents()
+        {
+            if (awEventsHooked)
+            {
+                return;
+            }
+            awEventsHooked = true;
+            AwNextClient.Instance.LiveUnlock += OnAwLiveUnlock;
+            AwNextClient.Instance.StateChanged += () =>
+            {
+                // Al conectarse, se piden ya los logros del juego en curso (si lo hay).
+                if (AwNextClient.Instance.State == AwState.Connected)
+                {
+                    Game cg;
+                    lock (gate)
+                    {
+                        cg = currentGame;
+                    }
+                    if (cg != null)
+                    {
+                        RequestAwInBackground(cg, true);
+                    }
+                }
+            };
+        }
+
+        // Ruta del .exe del juego en marcha (la ventana principal del juego), para que AW Next lo reconozca con el máximo acierto.
+        private string GameExeForAw(Game g)
+        {
+            try
+            {
+                List<int> pids = FindGamePids();
+                IntPtr hw = FindMainWindow(pids);
+                if (hw != IntPtr.Zero)
+                {
+                    uint pid;
+                    NativeMethods.GetWindowThreadProcessId(hw, out pid);
+                    string p = NativeMethods.GetProcessPath((int)pid);
+                    if (!string.IsNullOrEmpty(p))
+                    {
+                        return p;
+                    }
+                }
+                foreach (int pid in pids)
+                {
+                    string p = NativeMethods.GetProcessPath(pid);
+                    if (!string.IsNullOrEmpty(p))
+                    {
+                        return p;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return "";
+        }
+
+        private string GameLaunchOptionsForAw(Game g)
+        {
+            try
+            {
+                GameAction a = g.GameActions != null ? g.GameActions.FirstOrDefault(x => x.IsPlayAction) : null;
+                if (a != null && !string.IsNullOrEmpty(a.Arguments))
+                {
+                    return PlayniteApi.ExpandGameVariables(g, a.Arguments) ?? "";
+                }
+            }
+            catch
+            {
+            }
+            return "";
+        }
+
+        // Pide (en segundo plano, sin bloquear nada) los logros del juego a AW Next. Con force = false no repite la pregunta
+        // si se hizo hace menos de 10 s o si AW Next dijo hace poco que no conoce el juego.
+        private void RequestAwInBackground(Game g, bool force)
+        {
+            try
+            {
+                string src = settings.AchievementSource ?? "auto";
+                if ((src != "auto" && src != "awnext") || g == null || AwNextClient.Instance.State != AwState.Connected)
+                {
+                    return;
+                }
+                string id = g.Id.ToString();
+                if (!force)
+                {
+                    if ((DateTime.UtcNow - awAskedAt).TotalSeconds < 10 || AwNextClient.Instance.RecentlyNotFound(id, 60))
+                    {
+                        return;
+                    }
+                }
+                if (Interlocked.CompareExchange(ref awAsking, 1, 0) != 0)
+                {
+                    return;
+                }
+                awAskedAt = DateTime.UtcNow;
+                string name = g.Name ?? "";
+                string steam = IsSteamGame(g) ? g.GameId : "";
+                Task.Run(() =>
+                {
+                    try
+                    {
+                        string exe = GameExeForAw(g);
+                        string opts = GameLaunchOptionsForAw(g);
+                        AwGameData d = AwNextClient.Instance.Request(id, exe, opts, steam, name);
+                        if (d != null)
+                        {
+                            OnAwDataChanged(id, null);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.Warn(ex, "Error al pedir los logros a AW Next");
+                    }
+                    finally
+                    {
+                        Interlocked.Exchange(ref awAsking, 0);
+                    }
+                });
+            }
+            catch
+            {
+            }
+        }
+
+        // Un desbloqueo (o progreso) real del juego en curso: se vuelve a pedir la lista y, con el menú abierto, se refresca.
+        private void OnAwLiveUnlock(string awAppId, string achievementId)
+        {
+            try
+            {
+                Game g;
+                lock (gate)
+                {
+                    g = currentGame;
+                }
+                if (g == null)
+                {
+                    return;
+                }
+                string id = g.Id.ToString();
+                string known = AwNextClient.Instance.PlayniteIdForAwId(awAppId);
+                if (known != null && known != id)
+                {
+                    return; // es de otro juego
+                }
+                Task.Run(() =>
+                {
+                    try
+                    {
+                        // Si hay una petición en curso se espera un momento para no perder el cambio.
+                        for (int i = 0; i < 20 && Interlocked.CompareExchange(ref awAsking, 1, 0) != 0; i++)
+                        {
+                            Thread.Sleep(250);
+                        }
+                        if (awAsking != 1)
+                        {
+                            return;
+                        }
+                        try
+                        {
+                            awAskedAt = DateTime.UtcNow;
+                            AwGameData d = AwNextClient.Instance.Request(id, GameExeForAw(g), GameLaunchOptionsForAw(g),
+                                                                          IsSteamGame(g) ? g.GameId : "", g.Name ?? "");
+                            if (d != null)
+                            {
+                                OnUnlockToast(d, achievementId);
+                                OnAwDataChanged(id, achievementId);
+                            }
+                        }
+                        finally
+                        {
+                            Interlocked.Exchange(ref awAsking, 0);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.Warn(ex, "Error al actualizar los logros tras un aviso de AW Next");
+                    }
+                });
+            }
+            catch
+            {
+            }
+        }
+
+        private static string AchKey(string s)
+        {
+            if (string.IsNullOrEmpty(s))
+            {
+                return "";
+            }
+            StringBuilder sb = new StringBuilder();
+            foreach (char c in s)
+            {
+                if (char.IsLetterOrDigit(c))
+                {
+                    sb.Append(char.ToLowerInvariant(c));
+                }
+            }
+            return sb.ToString();
+        }
+
+        private readonly HashSet<string> shotLogged = new HashSet<string>();
+
+        // Captura que Playnite Achievements guardó al desbloquear un logro. Se busca en la carpeta que indican sus ajustes
+        // (si se puede leer) y en su carpeta de datos, por el nombre API o el nombre del logro dentro de la ruta. Solo lee.
+        private string FindAchShot(AchievementItem a)
+        {
+            Game g;
+            lock (gate)
+            {
+                g = currentGame;
+            }
+            if (g == null || a == null)
+            {
+                return null;
+            }
+            List<string> roots = new List<string>();
+            try
+            {
+                string pa = Path.Combine(PlayniteApi.Paths.ExtensionsDataPath, "e6aad2c9-6e06-4d8d-ac55-ac3b252b5f7b");
+                if (Directory.Exists(pa))
+                {
+                    foreach (string f in Directory.GetFiles(pa, "*.json", SearchOption.TopDirectoryOnly))
+                    {
+                        try
+                        {
+                            FileInfo fi = new FileInfo(f);
+                            if (fi.Length > 600 * 1024)
+                            {
+                                continue;
+                            }
+                            string txt = File.ReadAllText(f);
+                            foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(txt, "\"([^\"]*(?:[Ss]creenshot|[Cc]apture)[^\"]*)\"\\s*:\\s*\"([^\"]+)\""))
+                            {
+                                string v = m.Groups[2].Value.Replace("\\\\", "\\");
+                                if (v.Length > 2 && Directory.Exists(v) && !roots.Contains(v))
+                                {
+                                    roots.Add(v);
+                                }
+                            }
+                        }
+                        catch
+                        {
+                        }
+                    }
+                    roots.Add(pa);
+                }
+            }
+            catch
+            {
+            }
+            string api = AchKey(a.Api);
+            string nm = AchKey(a.Name);
+            string gid = g.Id.ToString().ToLowerInvariant();
+            string gname = AchKey(g.Name);
+            string best = null;
+            DateTime bestTime = DateTime.MinValue;
+            int scanned = 0;
+            foreach (string root in roots)
+            {
+                try
+                {
+                    foreach (string f in Directory.EnumerateFiles(root, "*.*", SearchOption.AllDirectories))
+                    {
+                        if (++scanned > 20000)
+                        {
+                            break;
+                        }
+                        string ext = Path.GetExtension(f).ToLowerInvariant();
+                        if (ext != ".png" && ext != ".jpg" && ext != ".jpeg" && ext != ".webp" && ext != ".bmp")
+                        {
+                            continue;
+                        }
+                        string key = AchKey(f.Substring(root.Length));
+                        bool byAch = (api.Length > 2 && key.Contains(api)) || (nm.Length > 3 && key.Contains(nm));
+                        if (!byAch)
+                        {
+                            continue;
+                        }
+                        // En una carpeta general hace falta además que la ruta nombre el juego (por su id o su nombre).
+                        bool byGame = key.Contains(AchKey(gid)) || (gname.Length > 2 && key.Contains(gname));
+                        if (!byGame && roots.IndexOf(root) == roots.Count - 1)
+                        {
+                            continue;
+                        }
+                        DateTime t = File.GetLastWriteTimeUtc(f);
+                        if (t > bestTime)
+                        {
+                            bestTime = t;
+                            best = f;
+                        }
+                    }
+                }
+                catch
+                {
+                }
+                if (best != null)
+                {
+                    break;
+                }
+            }
+            string logKey = g.Id + "|" + a.Api;
+            lock (shotLogged)
+            {
+                if (shotLogged.Add(logKey))
+                {
+                    logger.Info("Captura del logro \"" + a.Name + "\": " + (best ?? "no encontrada") + " (" + scanned + " archivos mirados en " + roots.Count + " carpeta(s): " + string.Join(" ; ", roots) + ").");
+                }
+            }
+            return best;
+        }
+
+        private string lastToastApi;
+        private DateTime lastToastAt = DateTime.MinValue;
+
+        // Aviso dorado de logro conseguido (opcional). Solo con el juego en pantalla: con el menú abierto el logro ya sale resaltado en la lista.
+        private void OnUnlockToast(AwGameData d, string api)
+        {
+            try
+            {
+                if (!settings.UnlockToast || activeMenu != null || d == null || d.Items == null || string.IsNullOrEmpty(api))
+                {
+                    return;
+                }
+                AchievementItem a = d.Items.FirstOrDefault(x => string.Equals(x.Api, api, StringComparison.OrdinalIgnoreCase));
+                if (a == null || !a.Unlocked)
+                {
+                    return;
+                }
+                if (lastToastApi == api && (DateTime.UtcNow - lastToastAt).TotalSeconds < 15)
+                {
+                    return; // el mismo aviso llegó dos veces
+                }
+                lastToastApi = api;
+                lastToastAt = DateTime.UtcNow;
+                string name = a.Hidden && string.IsNullOrEmpty(a.Name) ? Loc.T("Logro secreto") : a.Name;
+                int tier = MenuWindow.TrophyTier(a);
+                logger.Info("Aviso de logro: \"" + name + "\".");
+                UiFeedback.Play(UiFeedback.Kind.Trophy);
+                PlayniteApi.MainView.UIDispatcher.BeginInvoke(new Action(() => Toast.ShowTrophy(Loc.T("Logro desbloqueado"), name, a.IconPath, tier)));
+            }
+            catch
+            {
+            }
+        }
+
+        // Llegaron datos nuevos de AW Next. Si la pantalla de logros está abierta, se actualiza al momento.
+        private void OnAwDataChanged(string playniteGameId, string focusApi)
+        {
+            MenuWindow w = activeMenu;
+            if (w == null)
+            {
+                return;
+            }
+            PlayniteApi.MainView.UIDispatcher.BeginInvoke(new Action(() =>
+            {
+                try
+                {
+                    MenuWindow m = activeMenu;
+                    Game g;
+                    lock (gate)
+                    {
+                        g = currentGame;
+                    }
+                    if (m == null || g == null || g.Id.ToString() != playniteGameId || !m.InAchievements)
+                    {
+                        return;
+                    }
+                    List<AchievementItem> list = GetAchievements();
+                    if (list == null)
+                    {
+                        return;
+                    }
+                    int got = list.Count(x => x.Unlocked);
+                    double frac = list.Count > 0 ? (double)got / list.Count : 0;
+                    string summary = Loc.T("{0} de {1} · {2} %", got, list.Count, (int)Math.Round(frac * 100));
+                    m.RefreshAchievements(list, summary, frac, focusApi);
+                }
+                catch (Exception ex)
+                {
+                    logger.Warn(ex, "No se pudo refrescar la pantalla de logros");
+                }
+            }));
+        }
+
         private List<AchievementItem> GetAchievements()
         {
             try
@@ -3277,15 +5020,58 @@ namespace ConsoleOverlay
                 }
                 string id = g.Id.ToString();
                 string steamId = IsSteamGame(g) ? g.GameId : null;
-                long stamp = AchievementReader.Stamp(PlayniteApi.Paths.ExtensionsDataPath) ^ (SteamLive.Stamp(steamId) * 31);
-                // Se vuelve a leer si la base de datos de Playnite Achievements cambió desde la última lectura.
+                string source = settings.AchievementSource ?? "auto";
+                if (source == "none")
+                {
+                    return null;
+                }
+                // Achievement Watcher Next: solo se usa lo que ya llegó en segundo plano; el menú nunca espera a la conexión.
+                AwGameData aw = null;
+                if (source == "auto" || source == "awnext")
+                {
+                    aw = AwNextClient.Instance.Cached(id);
+                    RequestAwInBackground(g, false);
+                }
+                long stamp = (aw != null ? aw.Version * 7919 : AchievementReader.Stamp(PlayniteApi.Paths.ExtensionsDataPath) ^ (SteamLive.Stamp(steamId) * 31))
+                             ^ (aw != null ? 1 : 0) ^ (long)source.GetHashCode();
+                // Se vuelve a leer si cambiaron los datos desde la última lectura.
                 if (achFor == id && stamp == achStamp)
                 {
                     return achCache;
                 }
-                AchievementReader.Preload(PlayniteApi.Paths.ApplicationPath);
-                List<AchievementItem> list = AchievementReader.Read(PlayniteApi.Paths.ExtensionsDataPath, g.Id,
-                                                                    m => logger.Info(m));
+                List<AchievementItem> list;
+                if (aw != null)
+                {
+                    list = aw.Items.ToList();
+                    if (achSourceLogged != id + "|aw")
+                    {
+                        achSourceLogged = id + "|aw";
+                        logger.Info("Logros: fuente usada para \"" + g.Name + "\": Achievement Watcher Next (" + list.Count + ").");
+                    }
+                    steamId = null; // el estado de Steam solo se mezcla con los datos de Playnite Achievements
+                }
+                else if (source == "awnext")
+                {
+                    if (achSourceLogged != id + "|none")
+                    {
+                        achSourceLogged = id + "|none";
+                        logger.Info("Logros: AW Next no tiene datos de \"" + g.Name + "\" (fuente elegida: solo AW Next); la fila Logros se oculta.");
+                    }
+                    achCache = null;
+                    achFor = id;
+                    achStamp = stamp;
+                    return null;
+                }
+                else
+                {
+                    AchievementReader.Preload(PlayniteApi.Paths.ApplicationPath);
+                    list = AchievementReader.Read(PlayniteApi.Paths.ExtensionsDataPath, g.Id, m => logger.Info(m));
+                    if (list != null && achSourceLogged != id + "|pa")
+                    {
+                        achSourceLogged = id + "|pa";
+                        logger.Info("Logros: fuente usada para \"" + g.Name + "\": Playnite Achievements (" + list.Count + ").");
+                    }
+                }
                 if (list != null && steamId != null)
                 {
                     // Estado local de Steam: refleja logros y contadores al momento, sin esperar al otro plugin.
@@ -3600,14 +5386,16 @@ namespace ConsoleOverlay
                             }
                         });
                         logger.Info("Captura nueva de \"" + name + "\": " + file + (isRoot ? " (carpeta raíz: se reconoce por el nombre del archivo)" : " (carpeta recordada para este juego)"));
-                        if (!isRoot)
+                        if (!isRoot && !CaptureScanner.IsJunkPath(dir))
                         {
                             RememberFolder(id, dir);
                         }
+                        ShowToast(Loc.T("Captura guardada"), Toast.Kind.Ok);
                         return;
                     }
                     logger.Info("Captura de \"" + name + "\": no ha aparecido ningún archivo nuevo en " + string.Join("; ", roots.Take(8)) +
                                 ". Indica en Ajustes la carpeta donde tu programa guarda las capturas.");
+                    ShowToast(Loc.T("No se detectó la captura"), Toast.Kind.Warn);
                     Notify(Loc.T("No he detectado ninguna captura nueva. Comprueba en Ajustes el programa de captura, su atajo y la carpeta donde guarda."));
                 }
                 catch (Exception ex)
@@ -3643,9 +5431,26 @@ namespace ConsoleOverlay
                 {
                     direct.AddRange(CaptureScanner.SteamFolders(g.GameId));
                 }
-                direct.AddRange(LearnedFolders(id));
                 List<string> names = CaptureNames(g);
-                List<CaptureItem> list = CaptureScanner.Scan(names, roots, 60, direct);
+                // Carpetas aprendidas: las que llevan el nombre del juego son suyas enteras; las demás («Playnite», «unknown»...) las
+                // comparten varios juegos y solo cuentan los archivos guardados durante una sesión de este.
+                List<string> shared = CaptureScanner.SharedFolders(roots);
+                foreach (string lf in LearnedFolders(id))
+                {
+                    if (CaptureScanner.IsJunkPath(lf))
+                    {
+                        continue;
+                    }
+                    if (CaptureScanner.IsGameFolder(lf, names))
+                    {
+                        direct.Add(lf);
+                    }
+                    else
+                    {
+                        shared.Add(lf);
+                    }
+                }
+                List<CaptureItem> list = CaptureScanner.Scan(names, roots, 60, direct, shared, SessionsOf(g.Id));
                 logger.Info("Capturas de \"" + g.Name + "\": " + list.Count + " encontradas en " + sw.ElapsedMilliseconds + " ms");
                 if (list.Count == 0)
                 {
@@ -3699,18 +5504,88 @@ namespace ConsoleOverlay
             }
         }
 
+        private ImageSource SafeCover(Game g)
+        {
+            try
+            {
+                return LoadCover(g);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         private bool Confirm(string text)
+        {
+            return Confirm(text, null, null, null);
+        }
+
+        private ConfirmSpec pendingConfirm;   // la pantalla que se va a abrir es una pregunta (tarjeta centrada)
+
+        // Pregunta de confirmación en una tarjeta centrada: icono de la acción, la pregunta, su consecuencia, el juego afectado
+        // y dos botones («Cancelar», enfocado por defecto, y la acción). El texto llega entero y se parte por el signo de
+        // interrogación: la pregunta es el título y lo demás, la consecuencia.
+        private bool Confirm(string text, string glyph, string yesText, string gameName)
+        {
+            return Confirm(text, glyph, yesText, gameName, null);
+        }
+
+        private bool Confirm(string text, string glyph, string yesText, string gameName, ImageSource gameCover)
         {
             if (!settings.ConfirmActions)
             {
                 return true;
             }
+            if (gameName != null && gameCover == null)
+            {
+                // Carátula del juego en curso (el que se va a cerrar) para la ficha de la tarjeta.
+                try
+                {
+                    Game cg;
+                    lock (gate)
+                    {
+                        cg = currentGame;
+                    }
+                    if (cg != null)
+                    {
+                        gameCover = GetCover(cg);
+                    }
+                }
+                catch
+                {
+                }
+            }
+            string title = text ?? "", sub = "";
+            int q = title.IndexOfAny(new[] { '?', '？' });
+            if (q >= 0 && q < title.Length - 1)
+            {
+                sub = title.Substring(q + 1).Trim();
+                title = title.Substring(0, q + 1).Trim();
+            }
             List<MenuEntry> items = new List<MenuEntry>
             {
-                new MenuEntry("check", Loc.T("Sí")),
-                new MenuEntry("x", Loc.T("No"))
+                new MenuEntry("check", yesText ?? Loc.T("Sí")),
+                new MenuEntry("x", Loc.T("Cancelar"))
             };
-            return Choose(text, Loc.T("Confirmar"), items, 1, 1, false) == 0;
+            pendingConfirm = new ConfirmSpec
+            {
+                Glyph = glyph ?? "check",
+                Title = title,
+                Sub = sub,
+                GameName = gameName,
+                Cover = gameCover,
+                YesText = yesText ?? Loc.T("Sí"),
+                NoText = Loc.T("Cancelar")
+            };
+            try
+            {
+                return Choose(text, Loc.T("Confirmar"), items, 1, 1, false) == 0;
+            }
+            finally
+            {
+                pendingConfirm = null;
+            }
         }
 
         // Guardián de foco: mientras hay un juego en marcha (y el menú no está abierto), Playnite no debe
@@ -3886,10 +5761,31 @@ namespace ConsoleOverlay
         {
             try
             {
+                // Se espera a que el juego tenga el foco (hasta 0,9 s) y después 0,9 s más: la Xbox Game Bar tarda en volver a
+                // reconocer el juego tras recuperar el foco; con menos margen abre su panel («Gaming features not available») y no captura.
+                IntPtr gw = gameHwnd;
+                int waitedFg = 0;
+                while (waitedFg < 900 && gw != IntPtr.Zero && NativeMethods.IsWindow(gw) && !NativeMethods.IsForeground(gw))
+                {
+                    Thread.Sleep(50);
+                    waitedFg += 50;
+                }
                 Thread.Sleep(900);
                 bool ok = KeyChord.Send(keys);
                 logger.Info("Atajo de " + what + " (" + keys + ") enviado: " + ok +
                             ". Primer plano: " + NativeMethods.Describe(NativeMethods.GetForegroundWindow()));
+                // Diagnóstico: si el programa de capturas abre su propio panel en vez de capturar, el primer plano deja de ser el juego.
+                Task.Run(() =>
+                {
+                    try
+                    {
+                        Thread.Sleep(1000);
+                        logger.Info("Atajo de " + what + ": 1 s después, primer plano: " + NativeMethods.Describe(NativeMethods.GetForegroundWindow()));
+                    }
+                    catch
+                    {
+                    }
+                });
             }
             catch (Exception ex)
             {
@@ -3901,6 +5797,11 @@ namespace ConsoleOverlay
         // se ocultan con el juego aún en pausa, se trae el reproductor al frente y, al cerrarse, vuelve el menú en la misma galería.
         private bool OpenExternalVideo(string path)
         {
+            return OpenExternalStart(new ProcessStartInfo(path) { UseShellExecute = true });
+        }
+
+        private bool OpenExternalStart(ProcessStartInfo psi, bool keepOpen = false, int waitMs = 8000, bool padMouse = false, bool killOnClose = false)
+        {
             MenuWindow w = activeMenu;
             if (w == null || extPlayerActive || noFocus)
             {
@@ -3909,18 +5810,40 @@ namespace ConsoleOverlay
             try
             {
                 extPlayerActive = true;
+                extPlayerKeepOpen = keepOpen;
                 extPlayerHwnd = IntPtr.Zero;
                 IntPtr before = NativeMethods.GetForegroundWindow();
-                w.HideForExternal();
-                HideCurtain();
-                Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
-                Task.Run(() => WatchExternalPlayer(w, before));
+                // El menú sigue a la vista mientras la ventana externa arranca: se oculta cuando esa ventana ya está pintada
+                // (WatchExternalPlayer). Así no se ve en medio ni Playnite ni el telón con la imagen del juego.
+                // El telón se queda arriba del todo mientras la ventana externa se abre (al ocultar el menú, Windows activa
+                // Playnite y lo pondría delante de un telón normal). Cuando la ventana externa aparece, el telón pasa justo detrás.
+                Process proc = Process.Start(psi);
+                if (proc != null && psi.RedirectStandardError)
+                {
+                    int lines = 0;
+                    proc.ErrorDataReceived += (s2, e2) =>
+                    {
+                        if (!string.IsNullOrWhiteSpace(e2.Data) && lines++ < 15)
+                        {
+                            logger.Info("Reproductor externo (error): " + e2.Data);
+                        }
+                    };
+                    proc.BeginErrorReadLine();
+                }
+                extKillProc = killOnClose ? proc : null;
+                extWaitCover = killOnClose;
+                if (padMouse)
+                {
+                    PadMouse.Start();
+                }
+                Task.Run(() => WatchExternalPlayer(w, before, proc, waitMs));
                 return true;
             }
             catch (Exception ex)
             {
                 logger.Warn(ex, "No se pudo abrir el clip con el reproductor externo");
                 extPlayerActive = false;
+                PadMouse.Stop();
                 try
                 {
                     w.ShowAfterExternal();
@@ -3940,16 +5863,44 @@ namespace ConsoleOverlay
             }
         }
 
-        private void WatchExternalPlayer(MenuWindow w, IntPtr before)
+        private void WatchExternalPlayer(MenuWindow w, IntPtr before, Process proc = null, int waitMs = 8000)
         {
             IntPtr player = IntPtr.Zero;
             try
             {
                 uint own = (uint)Process.GetCurrentProcess().Id;
                 Stopwatch sw = Stopwatch.StartNew();
-                while (extPlayerActive && sw.ElapsedMilliseconds < 8000 && player == IntPtr.Zero)
+                while (extPlayerActive && sw.ElapsedMilliseconds < waitMs && player == IntPtr.Zero)
                 {
                     Thread.Sleep(150);
+                    if (proc != null)
+                    {
+                        try
+                        {
+                            if (proc.HasExited)
+                            {
+                                int code = proc.ExitCode;
+                                logger.Info("Ventana externa: el proceso terminó con código " + code + " antes de abrir ventana.");
+                                if (code != 0)
+                                {
+                                    break;
+                                }
+                                // Código 0: un navegador que ya estaba abierto recoge la dirección y este proceso termina. La ventana
+                                // se busca entonces por el primer plano.
+                                proc = null;
+                                continue;
+                            }
+                            proc.Refresh();
+                            if (proc.MainWindowHandle != IntPtr.Zero)
+                            {
+                                player = proc.MainWindowHandle;
+                                break;
+                            }
+                        }
+                        catch
+                        {
+                        }
+                    }
                     IntPtr fg = NativeMethods.GetForegroundWindow();
                     if (fg == IntPtr.Zero || fg == before)
                     {
@@ -3964,16 +5915,38 @@ namespace ConsoleOverlay
                 }
                 if (player == IntPtr.Zero)
                 {
-                    logger.Info("Reproductor externo: no se detectó su ventana en 8 s; se vuelve al menú.");
+                    logger.Info("Reproductor externo: no se detectó su ventana en " + (waitMs / 1000) + " s; se vuelve al menú.");
                 }
                 else
                 {
                     extPlayerHwnd = player;
+                    // Mientras la ventana nueva arranca, el menú sigue delante (siempre encima) y la tapa. Se espera a que ocupe
+                    // toda la pantalla (los navegadores abren a un tamaño y luego pasan a pantalla completa) y a que se pinte.
+                    Stopwatch cover = Stopwatch.StartNew();
+                    // Solo con la ventana propia (pantalla completa); el navegador del PC puede ir maximizado y no taparla nunca.
+                    while (extWaitCover && extPlayerActive && cover.ElapsedMilliseconds < 4000 && !NativeMethods.CoversScreen(player))
+                    {
+                        Thread.Sleep(40);
+                    }
+                    Thread.Sleep(cover.ElapsedMilliseconds < 4000 ? 300 : 0);
+                    logger.Info("Ventana externa: ocupa la pantalla = " + NativeMethods.CoversScreen(player) + " tras " + cover.ElapsedMilliseconds + " ms");
+                    // Orden de capas, de arriba abajo: ventana externa > menú > telón > Playnite. Primero el menú deja de estar
+                    // «siempre encima» (sigue delante de todo lo demás), después la ventana externa pasa al frente y el menú
+                    // queda justo detrás de ella. Así lo que se ve debajo del navegador es el menú, no el juego.
+                    IntPtr menuHwnd = IntPtr.Zero;
+                    PlayniteApi.MainView.UIDispatcher.Invoke(() =>
+                    {
+                        w.LowerForExternal();
+                        menuHwnd = w.Hwnd;
+                    });
                     NativeMethods.BringToFront(player, false);
+                    PlayniteApi.MainView.UIDispatcher.Invoke(() => w.PlaceBehindExternal(player));
+                    NativeMethods.PlaceBehind(curtainHwnd, menuHwnd);
+                    PadMouse.Nudge(); // por si el navegador dejó de pintar mientras el menú lo tapaba
                     logger.Info("Reproductor externo abierto: " + NativeMethods.Describe(player));
                     while (extPlayerActive && NativeMethods.IsWindow(player))
                     {
-                        Thread.Sleep(300);
+                        Thread.Sleep(100);
                     }
                     logger.Info("Reproductor externo cerrado, se vuelve al menú.");
                 }
@@ -3986,12 +5959,36 @@ namespace ConsoleOverlay
             {
                 extPlayerActive = false;
                 extPlayerHwnd = IntPtr.Zero;
+                PadMouse.Stop();
+                // Ventana propia del navegador: al volver no debe quedar ningún proceso suyo abierto.
+                Process kill = extKillProc;
+                extKillProc = null;
+                if (kill != null)
+                {
+                    try
+                    {
+                        if (!kill.HasExited && !kill.WaitForExit(1200))
+                        {
+                            kill.Kill();
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
                 try
                 {
                     if (activeMenu == w)
                     {
+                        // El menú, arriba del todo; el telón (si hacía falta crearlo), detrás de él.
+                        IntPtr mh = IntPtr.Zero;
+                        PlayniteApi.MainView.UIDispatcher.Invoke(() =>
+                        {
+                            w.ShowAfterExternal();
+                            mh = w.Hwnd;
+                        });
                         ShowCurtain(gameHwnd);
-                        PlayniteApi.MainView.UIDispatcher.Invoke(() => w.ShowAfterExternal());
+                        NativeMethods.PlaceBehind(curtainHwnd, mh);
                     }
                 }
                 catch (Exception ex)
@@ -4028,20 +6025,56 @@ namespace ConsoleOverlay
                 try
                 {
                     List<string> roots = CaptureRoots();
-                    for (int i = 0; i < 10; i++)
+                    for (int i = 0; i < 40; i++)
                     {
-                        Thread.Sleep(1000);
+                        Thread.Sleep(250);
                         string file = CaptureScanner.FindNewCapture(roots, since);
+                        if (file != null && !CaptureScanner.IsVideoFile(file))
+                        {
+                            file = null; // una captura de pantalla (p. ej. Win+Impr Pant) no es el clip
+                        }
                         if (file != null)
                         {
-                            logger.Info("Clip: archivo nuevo encontrado: " + file);
+                            logger.Info("Clip: archivo nuevo encontrado tras " + ((i + 1) * 250) + " ms: " + file);
+                            // Se espera a que el tamaño se estabilice (la Game Bar sigue escribiendo) y se registra la duración real.
+                            long last = -1;
+                            for (int k = 0; k < 12; k++)
+                            {
+                                long len = 0;
+                                try
+                                {
+                                    len = new FileInfo(file).Length;
+                                }
+                                catch
+                                {
+                                }
+                                if (len > 0 && len == last)
+                                {
+                                    break;
+                                }
+                                last = len;
+                                Thread.Sleep(250);
+                            }
+                            try
+                            {
+                                TimeSpan? d = Mp4Info.Duration(file);
+                                logger.Info("Clip: duración real " + (d.HasValue ? d.Value.TotalSeconds.ToString("0.0") + " s" : "desconocida") +
+                                            ", " + (last / 1024) + " KB.");
+                            }
+                            catch
+                            {
+                            }
+                            ShowToast(Loc.T("Clip guardado"), Toast.Kind.Ok);
                             return;
                         }
                     }
                     logger.Info("Clip: no apareció ningún archivo nuevo en 10 s" + (elevated ? " (el juego se ejecuta como administrador)" : "") + ".");
+                    ShowToast(Loc.T("No se guardó el clip"), Toast.Kind.Warn);
                     Notify(elevated
                         ? Loc.T("El juego se ejecuta como administrador: las teclas del atajo no llegan. Ejecuta Playnite como administrador o quita esa opción al juego.")
-                        : Loc.T("La Game Bar no guardó el clip. Activa «Grabar lo que ha pasado» en Configuración › Juegos › Capturas."));
+                        : (settings.CapturePreset == "Xbox Game Bar" || settings.CapturePreset == "Ninguno"
+                            ? Loc.T("La Game Bar no guardó el clip. Activa «Grabar lo que ha pasado» en Configuración › Juegos › Capturas.")
+                            : Loc.T("Tu programa de captura no guardó el clip. Comprueba que está abierto, que el atajo coincide con el suyo y que ningún otro programa (p. ej. el de la tarjeta gráfica) usa las mismas teclas.")));
                 }
                 catch (Exception ex)
                 {
@@ -4104,6 +6137,7 @@ namespace ConsoleOverlay
                         }
                         string title = null;
                         string total = null;
+                        MenuWindow.StoryFraction = -1;
                         ImageSource cover = null;
                         ImageSource backdrop = null;
                         string text = message;
@@ -4113,6 +6147,7 @@ namespace ConsoleOverlay
                             cover = GetCover(g);
                             backdrop = GetBackdrop(g);
                             total = Loc.T("Total {0}", FormatPlaytime(g.Playtime));
+                            MenuWindow.StoryFraction = StoryProgress(g);
                             text = null;
                         }
                         Func<string> session = () => Loc.T("Sesión {0}", SessionText());
@@ -4161,6 +6196,9 @@ namespace ConsoleOverlay
                                 logger.Info("Tiempo: datos listos, creando ventana del menú a los " + tm.ElapsedMilliseconds + " ms");
                             }
                             MenuWindow.NextRecents = pendingRecents;
+                            MenuWindow.NextDownload = pendingDownload;
+                            MenuWindow.NextDownloadsKey = pendingDownloadsKey;
+                            MenuWindow.NextConfirm = pendingConfirm;
                             MenuWindow created = new MenuWindow(title, text, items, defaultIndex, cancelIndex, cover, backdrop,
                                                                 session, total, ResolveButtonStyle(), settings.UseGuideButton, accent, themeFont);
                             created.OnChosen = chosenIndex =>
@@ -4188,6 +6226,7 @@ namespace ConsoleOverlay
                                     return pausedPids.Contains(pid);
                                 }
                             };
+                            created.SwitcherShown = OnTaskSwitcherShown;
                             created.LeftToGame = () =>
                             {
                                 if (switching || leavingToGame)
@@ -4283,6 +6322,9 @@ namespace ConsoleOverlay
                         {
                             w.OnChosen = handler;
                             w.Recents = pendingRecents;
+                            w.DownloadText = pendingDownload;
+                            w.DownloadsKey = pendingDownloadsKey;
+                            w.ConfirmCard = pendingConfirm;
                             if (achList != null)
                             {
                                 w.SetAchievements(title, achSummary, achFraction, achList, cover, backdrop);
@@ -4447,6 +6489,54 @@ namespace ConsoleOverlay
             {
                 logger.Warn(ex, "No se pudo cargar la imagen del juego");
                 return null;
+            }
+        }
+
+        // Plugin «HowLongToBeat» (Id e08cd51f…): un JSON por juego con los tiempos en segundos. Solo se lee; si no está o no trae
+        // tiempos de historia, devuelve -1 y no se pinta la barra.
+        private sealed class HltbData
+        {
+            public double MainStoryAverage { get; set; }
+            public double MainStoryMedian { get; set; }
+            public double MainStoryClassic { get; set; }
+        }
+
+        private sealed class HltbItem
+        {
+            public HltbData GameHltbData { get; set; }
+        }
+
+        private sealed class HltbFile
+        {
+            public List<HltbItem> Items { get; set; }
+        }
+
+        private double StoryProgress(Game g)
+        {
+            try
+            {
+                string file = Path.Combine(PlayniteApi.Paths.ExtensionsDataPath, "e08cd51f-9c9a-4ee3-a094-fde03b55492f", "HowLongToBeat", g.Id + ".json");
+                if (!File.Exists(file))
+                {
+                    return -1;
+                }
+                HltbFile f = Serialization.FromJson<HltbFile>(File.ReadAllText(file));
+                HltbData d = f != null && f.Items != null && f.Items.Count > 0 ? f.Items[0].GameHltbData : null;
+                if (d == null)
+                {
+                    return -1;
+                }
+                double target = d.MainStoryAverage > 0 ? d.MainStoryAverage : (d.MainStoryMedian > 0 ? d.MainStoryMedian : d.MainStoryClassic);
+                if (target < 1800) // menos de media hora: dato dudoso
+                {
+                    return -1;
+                }
+                return Math.Min(1.0, g.Playtime / target);
+            }
+            catch (Exception ex)
+            {
+                logger.Info("HowLongToBeat: no se pudo leer los tiempos: " + ex.Message);
+                return -1;
             }
         }
 
@@ -4682,6 +6772,22 @@ namespace ConsoleOverlay
             // Playnite NO se pone "siempre encima": así el telón y el menú quedan siempre por encima
             // de él (si Playnite fuera "siempre encima", al activarse taparía el telón y parpadearía).
             Stopwatch swOpen = Stopwatch.StartNew();
+            // Último fotograma: se copia lo que se ve del juego AHORA, antes de que aparezca ninguna ventana del plugin (telón,
+            // menú). El hueco del menú muestra esa copia mientras el juego siga pausado: la miniatura en directo de Windows a
+            // veces sale negra al volver de Descargas o de Playnite y el menú pasaba a «Última captura».
+            MenuWindow.GoodFrame = null;
+            MenuWindow.GoodFrameFor = IntPtr.Zero;
+            if (settings.ShowLivePreview && gameHwnd != IntPtr.Zero && NativeMethods.IsForeground(gameHwnd))
+            {
+                ImageSource frame = MenuWindow.GrabScreenFrame();
+                logger.Info("Último fotograma: " + (frame != null ? "copiado de la pantalla" : "la pantalla se ve negra; se usa la miniatura de Windows") +
+                            " (" + swOpen.ElapsedMilliseconds + " ms)");
+                if (frame != null)
+                {
+                    MenuWindow.GoodFrame = frame;
+                    MenuWindow.GoodFrameFor = gameHwnd;
+                }
+            }
             ShowCurtain(gameHwnd);
             long tCurtain = swOpen.ElapsedMilliseconds;
             MutePlaynite(true);
@@ -4689,6 +6795,32 @@ namespace ConsoleOverlay
             NativeMethods.SetTopmost(playniteHwnd, false);
             long tPre = swOpen.ElapsedMilliseconds;
             bool front = NativeMethods.BringToFront(playniteHwnd, false);
+            if (!front)
+            {
+                // Algunos juegos (Unity, pantalla completa) tardan en soltar el foco y Playnite aparece solo 1-2 s después, cuando el
+                // menú ya se había dado por fallido y hacía falta pulsar otra vez. Se espera un poco más y se reintenta una vez.
+                Stopwatch swWait = Stopwatch.StartNew();
+                bool retried = false;
+                while (swWait.ElapsedMilliseconds < 2500)
+                {
+                    Thread.Sleep(100);
+                    if (NativeMethods.IsForeground(playniteHwnd))
+                    {
+                        front = true;
+                        break;
+                    }
+                    if (!retried && swWait.ElapsedMilliseconds >= 700)
+                    {
+                        retried = true;
+                        front = NativeMethods.BringToFront(playniteHwnd, false);
+                        if (front)
+                        {
+                            break;
+                        }
+                    }
+                }
+                logger.Info("Playnite tardó en pasar al frente: " + (front ? "lo consiguió" : "no lo consiguió") + " tras " + swWait.ElapsedMilliseconds + " ms de espera extra.");
+            }
             logger.Info("Tiempo: telón " + tCurtain + " ms, preparar " + (tPre - tCurtain) + " ms, traer Playnite " + (swOpen.ElapsedMilliseconds - tPre) + " ms");
             playniteMinimizedByGuard = false;
             RaiseCurtain();
@@ -5165,6 +7297,8 @@ namespace ConsoleOverlay
             }
 
             logger.Info("Volver al juego. PIDs: " + string.Join(",", pids));
+            MenuWindow.GoodFrame = null; // el juego sigue: la copia de su último fotograma ya no vale
+            MenuWindow.GoodFrameFor = IntPtr.Zero;
             Stopwatch swBack = Stopwatch.StartNew();
             // Se espera a que se suelten los botones del mando (p. ej. la B con la que se cierra el menú) ANTES de reanudar el juego;
             // si no, el juego despierta con el botón aún pulsado y lo lee como una pulsación suya.
@@ -5214,9 +7348,9 @@ namespace ConsoleOverlay
             if (!ok && !noFocus && NativeMethods.IsHung(target))
             {
                 // El juego muestra «No responde» (suele pasar justo al reanudarlo): se reintenta unos segundos antes de rendirse.
-                logger.Info("La ventana del juego no responde; se reintenta hasta 3 s.");
+                logger.Info("La ventana del juego no responde; se reintenta hasta 8 s.");
                 Stopwatch swHung = Stopwatch.StartNew();
-                while (!ok && swHung.ElapsedMilliseconds < 3000 && NativeMethods.IsWindow(target))
+                while (!ok && swHung.ElapsedMilliseconds < 8000 && NativeMethods.IsWindow(target))
                 {
                     Thread.Sleep(400);
                     ok = NativeMethods.BringToFront(target, false);
@@ -5283,7 +7417,35 @@ namespace ConsoleOverlay
             logger.Info("Tiempo: volver al juego en " + swBack.ElapsedMilliseconds + " ms");
             if (settings.MuteGame)
             {
-                AudioMuter.SetMute(pids.Union(mutedPids).ToList(), false);
+                List<int> unmute = pids.Union(mutedPids).ToList();
+                AudioMuter.SetMute(unmute, false);
+                // Si la salida de audio se desconectó mientras el juego estaba en pausa (tele apagada o en reposo), el juego vuelve a
+                // abrir su sonido unos segundos después de reanudarse y Windows le devuelve el silencio guardado. Se repite el
+                // «quitar silencio» varias veces tras volver, salvo que el menú se haya abierto de nuevo.
+                Task.Run(() =>
+                {
+                    try
+                    {
+                        foreach (int wait in new[] { 1500, 2500, 4000 })
+                        {
+                            Thread.Sleep(wait);
+                            bool open;
+                            lock (gate)
+                            {
+                                open = menuOpen || currentGame == null;
+                            }
+                            if (open || browsing)
+                            {
+                                return;
+                            }
+                            AudioMuter.SetMute(unmute, false);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.Warn(ex, "No se pudo repetir el quitar silencio tras volver al juego");
+                    }
+                });
             }
             mutedPids = new List<int>();
             noFocus = false;
@@ -5760,7 +7922,7 @@ namespace ConsoleOverlay
             }
         }
 
-        private void ActivatePlayniteWindow()
+        private void ActivatePlayniteWindow(bool ensureVisible = false)
         {
             try
             {
@@ -5775,8 +7937,30 @@ namespace ConsoleOverlay
                     {
                         w.WindowState = WindowState.Normal;
                     }
+                    // En el modo Fullscreen la ventana puede estar oculta para WPF (Visible=False) aunque Windows la dé por
+                    // activa: se veía una pantalla negra. Se hace visible antes de activarla.
+                    if (ensureVisible && !w.IsVisible)
+                    {
+                        logger.Info("Ir a Playnite: la ventana no estaba visible; se muestra.");
+                        if (w.Visibility != Visibility.Visible)
+                        {
+                            w.Visibility = Visibility.Visible;
+                        }
+                        if (!w.IsVisible)
+                        {
+                            w.Show();
+                        }
+                    }
+                    if (ensureVisible && w.Opacity < 1)
+                    {
+                        w.Opacity = 1;
+                    }
                     w.Activate();
                     w.Focus();
+                    if (ensureVisible)
+                    {
+                        w.InvalidateVisual();
+                    }
                 });
             }
             catch (Exception ex)
@@ -5869,6 +8053,39 @@ namespace ConsoleOverlay
             }
             catch
             {
+            }
+        }
+
+        // Aviso discreto sobre el juego (pastilla arriba al centro), si está activado en Ajustes.
+        private void ShowToast(string text, Toast.Kind kind)
+        {
+            try
+            {
+                if (!settings.CaptureToasts)
+                {
+                    return;
+                }
+                PlayniteApi.MainView.UIDispatcher.BeginInvoke(new Action(() => Toast.Show(text, kind)));
+            }
+            catch
+            {
+            }
+        }
+
+        // Estado de la grabación según los atajos enviados: el atajo de grabar alterna (empieza / para). Se pone a cero al cambiar de juego.
+        private volatile bool recordingActive;
+
+        private void OnRecordShortcutSent()
+        {
+            if (recordingActive)
+            {
+                recordingActive = false;
+                ShowToast(Loc.T("Grabación detenida"), Toast.Kind.Ok);
+            }
+            else
+            {
+                recordingActive = true;
+                ShowToast(Loc.T("Grabación iniciada"), Toast.Kind.Record);
             }
         }
 
